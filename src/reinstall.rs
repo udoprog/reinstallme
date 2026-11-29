@@ -1,0 +1,793 @@
+//! Replace the running binary with the latest GitHub release, for an app's
+//! `update` subcommand.
+//!
+//! It reads the latest release of a repository, compares its tag with the
+//! running version, downloads the archive for this platform
+//! (`<name>-<version>-<arch>-<os>.tar.gz`, `.zip` on Windows, binary at the
+//! root) and renames the new binary over the running one. On Windows the
+//! running executable is first moved aside to `<name>.old.exe`.
+//!
+//! Tags may be semantic versions (`1.2.3`, `v1.2.3`) or dated (`2026-05-04`,
+//! `2026-05-04-1`), see [`is_newer`].
+//!
+//! Networking is blocking; async apps call it from
+//! `tokio::task::spawn_blocking` or similar.
+//!
+//! # Examples
+//!
+//! ```no_run
+//! use reinstallme::reinstall::{Check, Update};
+//!
+//! let update = Update::new("trug", "udoprog/trug", env!("CARGO_PKG_VERSION")).force(false);
+//!
+//! match update.check()? {
+//!     Check::UpToDate { current, .. } => println!("trug {current} is up to date"),
+//!     Check::Available(pending) => {
+//!         println!("Downloading {}", pending.asset().name);
+//!         let (from, to) = (pending.current().to_owned(), pending.latest().to_owned());
+//!         pending.install()?;
+//!         println!("trug updated from {from} to {to}");
+//!     }
+//! }
+//! # Ok::<_, reinstallme::reinstall::Error>(())
+//! ```
+
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use std::env::consts::EXE_SUFFIX;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::{Arch, Os, Platform};
+
+impl Platform {
+    /// The platform this binary was built for, if releases are built for it.
+    pub fn current() -> Option<Self> {
+        let arch = if cfg!(target_arch = "x86_64") {
+            Arch::X86_64
+        } else if cfg!(target_arch = "aarch64") {
+            Arch::Aarch64
+        } else {
+            return None;
+        };
+
+        let os = if cfg!(target_os = "linux") {
+            Os::Linux
+        } else if cfg!(target_os = "macos") {
+            Os::Macos
+        } else if cfg!(target_os = "windows") {
+            Os::Windows
+        } else {
+            return None;
+        };
+
+        Some(Self::new(arch, os))
+    }
+
+    /// How the name of this platform's release archive ends, like
+    /// `-x86_64-linux.tar.gz` or `-x86_64-windows.zip`.
+    pub fn archive_suffix(&self) -> String {
+        let ext = match self.os {
+            Os::Windows => "zip",
+            _ => "tar.gz",
+        };
+
+        format!("-{self}.{ext}")
+    }
+}
+
+/// Whether `latest` is newer than `current`.
+///
+/// Compares the leading numeric segments split on `.` and `-` after an
+/// optional `v`, ignoring trailing zeros, so `1.2.3` and dated `2026-05-04`
+/// tags both order as expected. `None` if either is not a version, as with a
+/// build from source.
+pub fn is_newer(latest: &str, current: &str) -> Option<bool> {
+    Some(parse_version(latest)? > parse_version(current)?)
+}
+
+fn parse_version(version: &str) -> Option<Vec<u64>> {
+    let version = version.strip_prefix('v').unwrap_or(version);
+
+    let mut parts = version
+        .split(['.', '-'])
+        .map_while(|p| p.parse::<u64>().ok())
+        .collect::<Vec<_>>();
+
+    if parts.is_empty() {
+        return None;
+    }
+
+    while parts.len() > 1 && parts.last() == Some(&0) {
+        parts.pop();
+    }
+
+    Some(parts)
+}
+
+/// A GitHub release, as the releases API returns it.
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct Release {
+    /// The release's tag, like `v1.2.3` or `2026-05-04`.
+    pub tag_name: String,
+    /// Files attached to the release.
+    #[serde(default)]
+    pub assets: Vec<Asset>,
+}
+
+impl Release {
+    /// The tag without a leading `v`.
+    pub fn version(&self) -> &str {
+        self.tag_name.strip_prefix('v').unwrap_or(&self.tag_name)
+    }
+
+    /// The archive of `name` for `platform`.
+    pub fn asset(&self, name: &str, platform: Platform) -> Option<&Asset> {
+        let suffix = platform.archive_suffix();
+
+        self.assets.iter().find(|a| {
+            a.name
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('-') && rest.ends_with(&suffix))
+        })
+    }
+}
+
+/// A file attached to a [`Release`].
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct Asset {
+    /// The file name.
+    pub name: String,
+    /// Where to download it from.
+    pub browser_download_url: String,
+}
+
+/// An error raised while updating.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// The HTTP client could not be built.
+    Client(reqwest::Error),
+    /// A request failed.
+    Http {
+        /// The requested URL.
+        url: String,
+        /// The error.
+        source: reqwest::Error,
+    },
+    /// A response was not the expected JSON.
+    Json {
+        /// The requested URL.
+        url: String,
+        /// The error.
+        source: serde_json::Error,
+    },
+    /// A file operation failed.
+    Io {
+        /// The file operated on.
+        path: PathBuf,
+        /// The error.
+        source: io::Error,
+    },
+    /// A zip archive could not be read.
+    Zip {
+        /// The archive.
+        path: PathBuf,
+        /// The error.
+        source: zip::result::ZipError,
+    },
+    /// The archive has no binary at its root.
+    MissingBinary {
+        /// The archive.
+        path: PathBuf,
+        /// The binary looked for.
+        binary: String,
+    },
+    /// Releases are not built for the platform this binary runs on.
+    UnsupportedPlatform,
+    /// The latest release has no archive for this platform.
+    NoAsset {
+        /// The release's version.
+        version: String,
+        /// The platform.
+        platform: Platform,
+    },
+    /// The versions cannot be compared and the update was not forced.
+    Incomparable {
+        /// The latest release's version.
+        latest: String,
+        /// The running version.
+        current: String,
+    },
+    /// The executable is installed by a package manager or installer, which
+    /// should update it instead.
+    Managed {
+        /// The executable.
+        exe: PathBuf,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Client(_) => write!(f, "building the HTTP client"),
+            Error::Http { url, .. } => write!(f, "requesting {url}"),
+            Error::Json { url, .. } => write!(f, "reading the response from {url}"),
+            Error::Io { path, .. } | Error::Zip { path, .. } => write!(f, "{}", path.display()),
+            Error::MissingBinary { path, binary } => {
+                write!(f, "{}: no {binary} in the archive", path.display())
+            }
+            Error::UnsupportedPlatform => write!(f, "no prebuilt releases for this platform"),
+            Error::NoAsset { version, platform } => {
+                write!(
+                    f,
+                    "the latest release {version} has no archive for {platform}"
+                )
+            }
+            Error::Incomparable { latest, current } => write!(
+                f,
+                "cannot tell whether {latest} is newer than this build ({current}); force the update to install it anyway"
+            ),
+            Error::Managed { exe } => write!(
+                f,
+                "{} is managed by a package manager or installer; update it through that instead",
+                exe.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Client(source) | Error::Http { source, .. } => Some(source),
+            Error::Json { source, .. } => Some(source),
+            Error::Io { source, .. } => Some(source),
+            Error::Zip { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+fn io_error(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
+    move |source| Error::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+/// How to update an app from its GitHub releases.
+#[derive(Debug, Clone)]
+pub struct Update {
+    name: String,
+    binary: Option<String>,
+    repo: String,
+    current: String,
+    force: bool,
+    platform: Option<Platform>,
+}
+
+impl Update {
+    /// Update `name`, released from the GitHub repository `repo`
+    /// (`owner/name`), whose running version is `current`.
+    pub fn new(name: &str, repo: &str, current: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            binary: None,
+            repo: repo.to_owned(),
+            current: current.to_owned(),
+            force: false,
+            platform: None,
+        }
+    }
+
+    /// The binary in the archive, without `.exe`, when it is not named like
+    /// the project.
+    pub fn binary(mut self, binary: &str) -> Self {
+        self.binary = Some(binary.to_owned());
+        self
+    }
+
+    /// Install the latest release even if it is not newer than the running
+    /// version, or the versions cannot be compared.
+    pub fn force(mut self, force: bool) -> Self {
+        self.force = force;
+        self
+    }
+
+    /// Install the archive of another platform than the current one.
+    pub fn platform(mut self, platform: Platform) -> Self {
+        self.platform = Some(platform);
+        self
+    }
+
+    /// Look up the latest release and whether it should be installed.
+    ///
+    /// Refuses to replace an executable a package manager or installer owns:
+    /// under `/usr` (but not `/usr/local`) on Unix, under `Program Files` on
+    /// Windows.
+    pub fn check(&self) -> Result<Check, Error> {
+        let exe = std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(io_error(Path::new("current executable")))?;
+
+        if is_managed(&exe) {
+            return Err(Error::Managed { exe });
+        }
+
+        let platform = self
+            .platform
+            .or_else(Platform::current)
+            .ok_or(Error::UnsupportedPlatform)?;
+
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(format!("{}/{}", self.name, self.current))
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(None)
+            .build()
+            .map_err(Error::Client)?;
+
+        let url = format!("https://api.github.com/repos/{}/releases/latest", self.repo);
+        let body = get(&client, &url)?.bytes().map_err(|source| Error::Http {
+            url: url.clone(),
+            source,
+        })?;
+        let release: Release =
+            serde_json::from_slice(&body).map_err(|source| Error::Json { url, source })?;
+
+        let latest = release.version();
+
+        if !self.force {
+            match is_newer(latest, &self.current) {
+                Some(true) => {}
+                Some(false) => {
+                    return Ok(Check::UpToDate {
+                        current: self.current.clone(),
+                        latest: latest.to_owned(),
+                    });
+                }
+                None => {
+                    return Err(Error::Incomparable {
+                        latest: latest.to_owned(),
+                        current: self.current.clone(),
+                    });
+                }
+            }
+        }
+
+        let asset = release
+            .asset(&self.name, platform)
+            .ok_or_else(|| Error::NoAsset {
+                version: latest.to_owned(),
+                platform,
+            })?
+            .clone();
+
+        let binary = self.binary.as_deref().unwrap_or(&self.name);
+
+        Ok(Check::Available(Pending {
+            client,
+            name: self.name.clone(),
+            binary: format!("{binary}{EXE_SUFFIX}"),
+            current: self.current.clone(),
+            latest: latest.to_owned(),
+            asset,
+            exe,
+        }))
+    }
+}
+
+/// What [`Update::check`] found.
+#[derive(Debug)]
+pub enum Check {
+    /// The running version is the latest.
+    UpToDate {
+        /// The running version.
+        current: String,
+        /// The latest release's version.
+        latest: String,
+    },
+    /// A release to install.
+    Available(Pending),
+}
+
+/// A release ready to be installed over the running executable.
+#[derive(Debug)]
+pub struct Pending {
+    client: reqwest::blocking::Client,
+    name: String,
+    binary: String,
+    current: String,
+    latest: String,
+    asset: Asset,
+    exe: PathBuf,
+}
+
+impl Pending {
+    /// The running version.
+    pub fn current(&self) -> &str {
+        &self.current
+    }
+
+    /// The version to be installed.
+    pub fn latest(&self) -> &str {
+        &self.latest
+    }
+
+    /// The archive to be downloaded.
+    pub fn asset(&self) -> &Asset {
+        &self.asset
+    }
+
+    /// The executable to be replaced.
+    pub fn exe(&self) -> &Path {
+        &self.exe
+    }
+
+    /// Download the archive and replace the running executable with the
+    /// binary in it.
+    pub fn install(self) -> Result<(), Error> {
+        let dir = self.exe.parent().ok_or_else(|| Error::Io {
+            path: self.exe.clone(),
+            source: io::Error::other("the executable has no directory"),
+        })?;
+
+        // Next to the executable, so the new binary is renamed into place on
+        // the same filesystem.
+        let work = dir.join(format!(".{}-update{}", self.name, std::process::id()));
+        _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).map_err(io_error(&work))?;
+
+        let result = self.install_in(&work);
+        _ = fs::remove_dir_all(&work);
+        result
+    }
+
+    fn install_in(&self, work: &Path) -> Result<(), Error> {
+        let ext = if self.asset.name.ends_with(".zip") {
+            "zip"
+        } else {
+            "tar.gz"
+        };
+
+        let archive = work.join(format!("archive.{ext}"));
+        let url = &self.asset.browser_download_url;
+        let mut response = get(&self.client, url)?;
+        let mut file = File::create(&archive).map_err(io_error(&archive))?;
+        io::copy(&mut response, &mut file).map_err(io_error(&archive))?;
+        drop(file);
+
+        let new = work.join(&self.binary);
+        extract(&archive, &self.binary, &new)?;
+        replace(&new, &self.exe)
+    }
+}
+
+fn get(
+    client: &reqwest::blocking::Client,
+    url: &str,
+) -> Result<reqwest::blocking::Response, Error> {
+    client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|source| Error::Http {
+            url: url.to_owned(),
+            source,
+        })
+}
+
+fn is_managed(exe: &Path) -> bool {
+    if cfg!(windows) {
+        return ["ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .any(|dir| exe.starts_with(dir));
+    }
+
+    exe.starts_with("/usr") && !exe.starts_with("/usr/local")
+}
+
+/// Extract `binary` from the root of `archive` to `to`.
+///
+/// The archive is a zip if its name ends in `.zip`, else a gzipped tarball.
+pub fn extract(archive: &Path, binary: &str, to: &Path) -> Result<(), Error> {
+    let file = File::open(archive).map_err(io_error(archive))?;
+    let missing = || Error::MissingBinary {
+        path: archive.to_owned(),
+        binary: binary.to_owned(),
+    };
+
+    if archive.extension().is_some_and(|e| e == "zip") {
+        let zip_error = |source| Error::Zip {
+            path: archive.to_owned(),
+            source,
+        };
+
+        let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).map_err(zip_error)?;
+
+        let mut entry = match zip.by_name(binary) {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::FileNotFound) => return Err(missing()),
+            Err(error) => return Err(zip_error(error)),
+        };
+
+        let mut out = File::create(to).map_err(io_error(to))?;
+        io::copy(&mut entry, &mut out).map_err(io_error(to))?;
+        return Ok(());
+    }
+
+    let gz = flate2::read::GzDecoder::new(io::BufReader::new(file));
+    let mut tar = tar::Archive::new(gz);
+
+    for entry in tar.entries().map_err(io_error(archive))? {
+        let mut entry = entry.map_err(io_error(archive))?;
+
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+
+        let path = entry.path().map_err(io_error(archive))?;
+
+        let mut components = path
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir));
+
+        let is_binary = matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(name)), None) if name == binary
+        );
+
+        if is_binary {
+            let mut out = File::create(to).map_err(io_error(to))?;
+            io::copy(&mut entry, &mut out).map_err(io_error(to))?;
+            return Ok(());
+        }
+    }
+
+    Err(missing())
+}
+
+/// Rename `new` over the executable `exe`, making it executable on Unix.
+///
+/// On Windows, where a running executable cannot be replaced, `exe` is first
+/// moved aside to `<name>.old.exe`, and restored if the rename fails.
+pub fn replace(new: &Path, exe: &Path) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(new, fs::Permissions::from_mode(0o755)).map_err(io_error(new))?;
+    }
+
+    if cfg!(windows) {
+        let old = exe.with_extension("old.exe");
+        _ = fs::remove_file(&old);
+        fs::rename(exe, &old).map_err(io_error(exe))?;
+
+        if let Err(error) = fs::rename(new, exe) {
+            _ = fs::rename(&old, exe);
+            return Err(io_error(exe)(error));
+        }
+
+        return Ok(());
+    }
+
+    fs::rename(new, exe).map_err(io_error(exe))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("reinstallme-{name}-{}", std::process::id()));
+        _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn release(names: &[&str]) -> Release {
+        Release {
+            tag_name: "v0.2.0".into(),
+            assets: names
+                .iter()
+                .map(|n| Asset {
+                    name: (*n).into(),
+                    browser_download_url: format!("https://example.com/{n}"),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn compares_semver() {
+        let newer = |a, b| is_newer(a, b).unwrap();
+        assert!(newer("0.1.1", "0.1.0"));
+        assert!(newer("0.10.0", "0.9.9"));
+        assert!(newer("1.0", "0.9.9"));
+        assert!(newer("v0.2.0", "0.1.0"));
+        assert!(!newer("0.1.0", "0.1.0"));
+        assert!(!newer("0.1", "0.1.0"));
+        assert!(!newer("0.0.9", "0.1.0"));
+    }
+
+    #[test]
+    fn compares_dated() {
+        let newer = |a, b| is_newer(a, b).unwrap();
+        assert!(newer("2026-05-04", "2026-05-03"));
+        assert!(newer("2026-05-04", "2026-04-30"));
+        assert!(newer("2026-05-04-1", "2026-05-04"));
+        assert!(!newer("2026-05-04", "2026-05-04"));
+        assert!(!newer("2026-05-04-nightly", "2026-05-04"));
+        assert!(newer("2026-05-04", "0.0.8"));
+    }
+
+    #[test]
+    fn rejects_non_versions() {
+        assert!(is_newer("0.1.0", "git-abc1234").is_none());
+        assert!(is_newer("nightly", "0.1.0").is_none());
+        assert!(is_newer("", "0.1.0").is_none());
+    }
+
+    #[test]
+    fn names_platform_archives() {
+        let suffix = |arch, os| Platform::new(arch, os).archive_suffix();
+        assert_eq!(suffix(Arch::X86_64, Os::Linux), "-x86_64-linux.tar.gz");
+        assert_eq!(suffix(Arch::Aarch64, Os::Macos), "-aarch64-macos.tar.gz");
+        assert_eq!(suffix(Arch::X86_64, Os::Windows), "-x86_64-windows.zip");
+    }
+
+    #[test]
+    fn selects_the_platform_asset() {
+        let release = release(&[
+            "trug-0.2.0-x86_64-linux.tar.gz",
+            "trug-0.2.0-aarch64-macos.tar.gz",
+            "trug-0.2.0-x86_64-windows.zip",
+            "trugx-0.2.0-aarch64-linux.tar.gz",
+            "trug-0.2.0-1.fc45.x86_64.rpm",
+            "checksums.txt",
+        ]);
+
+        let name = |arch, os| {
+            release
+                .asset("trug", Platform::new(arch, os))
+                .map(|a| a.name.as_str())
+        };
+
+        assert_eq!(release.version(), "0.2.0");
+        assert_eq!(
+            name(Arch::X86_64, Os::Linux),
+            Some("trug-0.2.0-x86_64-linux.tar.gz")
+        );
+        assert_eq!(
+            name(Arch::Aarch64, Os::Macos),
+            Some("trug-0.2.0-aarch64-macos.tar.gz")
+        );
+        assert_eq!(
+            name(Arch::X86_64, Os::Windows),
+            Some("trug-0.2.0-x86_64-windows.zip")
+        );
+        assert_eq!(name(Arch::Aarch64, Os::Linux), None);
+        assert_eq!(name(Arch::X86_64, Os::Macos), None);
+    }
+
+    #[test]
+    fn parses_the_releases_api() {
+        let json = br#"{"tag_name":"2026-05-04","assets":[{"name":"wolo-2026-05-04-x86_64-linux.tar.gz","browser_download_url":"https://example.com/a","size":1}],"draft":false}"#;
+        let release: Release = serde_json::from_slice(json).unwrap();
+        assert_eq!(release.version(), "2026-05-04");
+        assert!(
+            release
+                .asset("wolo", Platform::new(Arch::X86_64, Os::Linux))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn detects_managed_installs() {
+        if cfg!(windows) {
+            return;
+        }
+
+        assert!(is_managed(Path::new("/usr/bin/wolo")));
+        assert!(is_managed(Path::new("/usr/sbin/wolo")));
+        assert!(!is_managed(Path::new("/usr/local/bin/wolo")));
+        assert!(!is_managed(Path::new("/home/me/.local/bin/wolo")));
+        assert!(!is_managed(Path::new("/usrx/bin/wolo")));
+    }
+
+    #[test]
+    fn extracts_from_tar_gz() {
+        let dir = temp("tar");
+        let archive = dir.join("archive.tar.gz");
+        let gz = flate2::write::GzEncoder::new(
+            File::create(&archive).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut builder = tar::Builder::new(gz);
+
+        for (name, data) in [
+            ("README.md", &b"readme"[..]),
+            ("sub/trug", b"nested"),
+            ("./trug", b"binary"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, name, data).unwrap();
+        }
+
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let out = dir.join("out");
+        extract(&archive, "trug", &out).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"binary");
+
+        let error = extract(&archive, "trug.exe", &dir.join("missing")).unwrap_err();
+        assert!(matches!(error, Error::MissingBinary { .. }), "{error}");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extracts_from_zip() {
+        let dir = temp("zip");
+        let archive = dir.join("archive.zip");
+
+        {
+            let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("README.md", options).unwrap();
+            zip.write_all(b"readme").unwrap();
+            zip.start_file("trug.exe", options).unwrap();
+            zip.write_all(b"exe").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let out = dir.join("out");
+        extract(&archive, "trug.exe", &out).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"exe");
+
+        let error = extract(&archive, "trug", &dir.join("missing")).unwrap_err();
+        assert!(matches!(error, Error::MissingBinary { .. }), "{error}");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replaces_the_executable() {
+        let dir = temp("replace");
+        let exe = dir.join(format!("trug{EXE_SUFFIX}"));
+        let new = dir.join("new");
+        fs::write(&exe, b"old").unwrap();
+        fs::write(&new, b"new").unwrap();
+
+        replace(&new, &exe).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        assert!(!new.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&exe).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

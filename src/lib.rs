@@ -11,8 +11,8 @@
 //! so every project ships the same well-tested installer instead of a
 //! hand-edited copy.
 //!
-//! * **Pure.** Rendering does no I/O and has no dependencies, so it runs
-//!   anywhere, including inside a wasm module.
+//! * **Pure.** Rendering does no I/O and the default build has no
+//!   dependencies, so it runs anywhere, including inside a wasm module.
 //! * **Configurable where projects differ.** The supported platforms, the
 //!   release tag format, the binary name and the Windows note.
 //! * **Conventional.** The script installs into
@@ -22,8 +22,9 @@
 //! Releases are expected to carry archives named
 //! `<name>-<version>-<arch>-<os>.tar.gz` with the binary at the archive root.
 //!
-//! The in-place reinstall half (an app's `update` subcommand) is planned
-//! behind the `reinstall` feature.
+//! With the `reinstall` feature, [`reinstall`](crate::reinstall) replaces a
+//! running binary with the latest of those releases, for an app's own
+//! `update` subcommand.
 //!
 //! # Examples
 //!
@@ -43,6 +44,12 @@
 #![no_std]
 
 extern crate alloc;
+
+#[cfg(feature = "reinstall")]
+extern crate std;
+
+#[cfg(feature = "reinstall")]
+pub mod reinstall;
 
 use alloc::string::String;
 use alloc::vec::Vec;
