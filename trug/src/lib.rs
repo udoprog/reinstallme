@@ -35,40 +35,56 @@
 //! [reinstallme]: https://crates.io/crates/reinstallme
 
 use reinstallme::{Arch, Os, Platform, Script, Version, Windows};
-use serde::Deserialize;
+use trug_module::musli::Decode;
+use trug_module::musli::value::Value;
 use trug_module::{Context, Input};
 
 /// The file the module writes.
 pub const OUTPUT: &str = "install.sh";
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The keys [`Config`] knows; musli skips unknown fields, so they are
+/// rejected by hand.
+const KEYS: &[&str] = &[
+    "name",
+    "repo",
+    "platforms",
+    "version",
+    "windows",
+    "binary",
+    "detect",
+    "os_note",
+    "asset_prefix",
+];
+
+#[derive(Debug, Decode)]
+#[musli(crate = trug_module::musli)]
 struct Config {
-    #[serde(default)]
+    #[musli(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[musli(default)]
     repo: Option<String>,
-    #[serde(default)]
+    #[musli(default)]
     platforms: Option<Vec<String>>,
-    #[serde(default)]
+    #[musli(default)]
     version: Option<String>,
-    #[serde(default)]
-    windows: Option<WindowsConfig>,
-    #[serde(default)]
+    #[musli(default)]
+    windows: Option<Value>,
+    #[musli(default)]
     binary: Option<String>,
-    #[serde(default)]
+    #[musli(default)]
     detect: Vec<String>,
-    #[serde(default)]
+    #[musli(default)]
     os_note: Option<String>,
-    #[serde(default)]
+    #[musli(default)]
     asset_prefix: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum WindowsConfig {
-    Mode(String),
-    Custom { note: Vec<String>, hint: String },
+/// The table form of `windows`.
+#[derive(Debug, Decode)]
+#[musli(crate = trug_module::musli)]
+struct CustomWindows {
+    note: Vec<String>,
+    hint: String,
 }
 
 /// Render `install.sh` for a module input.
@@ -76,13 +92,24 @@ enum WindowsConfig {
 /// This is what the module runs, without the context, so it can be called
 /// off wasm.
 pub fn render(input: &Input) -> Result<String, String> {
-    let config = match &input.config {
-        serde_json::Value::Null => serde_json::Value::Object(serde_json::Map::new()),
-        config => config.clone(),
-    };
+    let table: Value = input.config()?;
 
-    let config: Config =
-        serde_json::from_value(config).map_err(|e| format!("invalid config: {e}"))?;
+    if let Some(entries) = table.as_map() {
+        for (key, _) in entries {
+            match key.as_str() {
+                Some(key) if KEYS.contains(&key) => {}
+                Some(key) => {
+                    return Err(format!(
+                        "invalid config: unknown key `{key}`, expected one of `{}`",
+                        KEYS.join("`, `")
+                    ));
+                }
+                None => return Err(String::from("invalid config: keys must be strings")),
+            }
+        }
+    }
+
+    let config: Config = input.config()?;
 
     let package = input.package.as_ref();
 
@@ -143,16 +170,22 @@ pub fn render(input: &Input) -> Result<String, String> {
 
     let windows = match config.windows {
         None => Some(Windows::default()),
-        Some(WindowsConfig::Mode(mode)) => match mode.as_str() {
-            "zip" => Some(Windows::default()),
-            "none" => None,
-            other => {
+        Some(windows) => match windows.as_str() {
+            Some("zip") => Some(Windows::default()),
+            Some("none") => None,
+            Some(other) => {
                 return Err(format!(
                     "unknown `windows` `{other}`: expected `zip`, `none` or a table with `note` and `hint`"
                 ));
             }
+            None => {
+                let CustomWindows { note, hint } =
+                    trug_module::musli::value::decode_text(&windows).map_err(|e| {
+                        format!("invalid `windows`: expected `zip`, `none` or a table with `note` and `hint`: {e}")
+                    })?;
+                Some(Windows { note, hint })
+            }
         },
-        Some(WindowsConfig::Custom { note, hint }) => Some(Windows { note, hint }),
     };
 
     script = script

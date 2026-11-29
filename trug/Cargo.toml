@@ -29,10 +29,8 @@ unimplemented = "deny"
 
 [dependencies]
 reinstallme = { version = "0.1.0", path = ".." }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
 trug-module = { version = "0.1.0", path = "/home/me/repo/trug/crates/trug-module" }
 
 [package.metadata.trug.module]
-abi = 1
+abi = 2
 wasm = "module.wasm"

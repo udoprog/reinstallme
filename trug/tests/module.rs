@@ -4,7 +4,7 @@ use reinstallme_trug::render;
 use trug_module::Input;
 
 fn parse(json: &str) -> Input {
-    serde_json::from_str(json).unwrap()
+    trug_module::musli::json::from_str(json).unwrap()
 }
 
 fn assert_script(actual: &str, expected: &str) {
@@ -91,6 +91,10 @@ fn invalid_values() {
             "calver",
         ),
         (r#""platforms": ["x86_64-linux"], "windows": "msi""#, "msi"),
+        (
+            r#""platforms": ["x86_64-linux"], "windows": { "note": [] }"#,
+            "`windows`",
+        ),
         (
             r#""platforms": ["x86_64-linux"], "colour": "red""#,
             "colour",
