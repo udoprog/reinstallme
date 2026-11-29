@@ -5,7 +5,7 @@ authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 rust-version = "1.89"
 description = "A trug build module that renders a project's install.sh with reinstallme."
-documentation = "https://docs.rs/reinstallme-trug"
+documentation = "https://docs.rs/reinstallme"
 readme = "README.md"
 repository = "https://github.com/udoprog/reinstallme"
 license = "MIT OR Apache-2.0"
@@ -29,7 +29,7 @@ unimplemented = "deny"
 
 [dependencies]
 reinstallme = { version = "0.1.0", path = ".." }
-trug-module = "0.1.0"
+trug-module = "0.1.1"
 
 [package.metadata.trug.module]
 abi = "1.0"

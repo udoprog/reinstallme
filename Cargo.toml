@@ -40,9 +40,3 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 
 [package.metadata.docs.rs]
 all-features = true
-
-[profile.trug-module]
-inherits = "release"
-opt-level = "s"
-lto = true
-codegen-units = 1
