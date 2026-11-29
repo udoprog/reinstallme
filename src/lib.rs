@@ -18,13 +18,14 @@
 //! * **Pure.** Rendering does no I/O and the default build has no
 //!   dependencies, so it runs anywhere, including inside a wasm module.
 //! * **Configurable where projects differ.** The supported platforms, the
-//!   release tag format, the binary name and the Windows note.
+//!   release tag format, the binaries installed and the Windows note.
 //! * **Conventional.** The script installs into
 //!   `${<PROJECT>_INSTALL_DIR:-$HOME/.local/bin}` and `<PROJECT>_VERSION` pins
 //!   a release.
 //!
 //! Releases are expected to carry archives named
-//! `<name>-<version>-<arch>-<os>.tar.gz` with the binary at the archive root.
+//! `<name>-<version>-<arch>-<os>.tar.gz` with the binaries at the archive
+//! root.
 //! Their tags are the bare version (`0.1.4`, `v0.1.4`, `2026-05-04`) or the
 //! version prefixed with the project's name (`trug-0.1.4`), as tagged for a
 //! crate in a workspace; releases of other crates in the same repository are
@@ -207,7 +208,7 @@ impl core::error::Error for Error {}
 #[derive(Debug, Clone)]
 pub struct Script {
     name: String,
-    binary: Option<String>,
+    binaries: Vec<String>,
     repo: String,
     platforms: Vec<Platform>,
     detect: Vec<Os>,
@@ -226,7 +227,7 @@ impl Script {
     pub fn new(name: impl Into<String>, repo: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            binary: None,
+            binaries: Vec::new(),
             repo: repo.into(),
             platforms: Vec::new(),
             detect: Vec::new(),
@@ -239,8 +240,38 @@ impl Script {
     }
 
     /// The installed binary, when it is not named after the project.
+    ///
+    /// This replaces any binaries set with [`Script::binaries`].
     pub fn binary(mut self, binary: impl Into<String>) -> Self {
-        self.binary = Some(binary.into());
+        self.binaries = alloc::vec![binary.into()];
+        self
+    }
+
+    /// The binaries installed from the release archive, when it holds more
+    /// than one.
+    ///
+    /// The first is the primary binary: the script fails when the archive
+    /// lacks it. The others are installed when the archive has them and
+    /// skipped otherwise. An empty list installs the binary named after the
+    /// project. This replaces any binary set with [`Script::binary`].
+    ///
+    /// ```
+    /// use reinstallme::{Arch, Os, Platform, Script};
+    ///
+    /// let script = Script::new("mediavert", "udoprog/mediavert")
+    ///     .binaries(["mediavert", "bookvert", "audiovert"])
+    ///     .platform(Platform::new(Arch::X86_64, Os::Linux))
+    ///     .render()?;
+    ///
+    /// assert!(script.contains("for bin in mediavert bookvert audiovert; do"));
+    /// # Ok::<_, reinstallme::Error>(())
+    /// ```
+    pub fn binaries<I>(mut self, binaries: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<String>,
+    {
+        self.binaries = binaries.into_iter().map(Into::into).collect();
         self
     }
 
@@ -294,7 +325,15 @@ impl Script {
     /// Render the `install.sh` script.
     pub fn render(&self) -> Result<String, Error> {
         let name = checked(&self.name, false)?;
-        let binary = checked(self.binary.as_deref().unwrap_or(name), false)?;
+        let binaries = match self.binaries.as_slice() {
+            [] => alloc::vec![name],
+            binaries => binaries
+                .iter()
+                .map(|b| checked(b, false))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+
+        let binary = binaries.first().copied().unwrap_or(name);
         let prefix = checked(self.tag_prefix.as_deref().unwrap_or(name), false)?;
 
         let (owner, repo_name) = self
@@ -332,10 +371,15 @@ impl Script {
             out.push('\n');
         };
 
-        let described = if binary == name {
-            String::from(name)
-        } else {
-            alloc::format!("{name} (`{binary}`)")
+        let described = match binaries.as_slice() {
+            [binary] if *binary == name => String::from(name),
+            binaries => {
+                let listed = binaries
+                    .iter()
+                    .map(|b| alloc::format!("`{b}`"))
+                    .collect::<Vec<_>>();
+                alloc::format!("{name} ({})", listed.join(", "))
+            }
         };
 
         line("#!/bin/sh");
@@ -421,8 +465,15 @@ impl Script {
             String::from("-")
         };
 
+        let install = if binaries.len() > 1 {
+            INSTALL_MANY.replace("@BINS@", &binaries.join(" "))
+        } else {
+            String::from(INSTALL_ONE)
+        };
+
         let tail = TAIL
             .trim_start_matches('\n')
+            .replace("@INSTALL@", install.trim_matches('\n'))
             .replace("@ASSET@", &asset)
             .replace("@ENV@", &env)
             .replace("@PREFIX@", prefix)
@@ -550,15 +601,36 @@ trap 'rm -rf "$tmp"' EXIT INT TERM
 
 say "downloading $url"
 fetch "$url" "$tmp/@BIN@.tar.gz" || die "download failed"
-tar -xzf "$tmp/@BIN@.tar.gz" -C "$tmp" @BIN@ || die "archive has no @BIN@ binary"
-
-mkdir -p "$dir"
-mv "$tmp/@BIN@" "$dir/@BIN@"
-chmod +x "$dir/@BIN@"
-say "installed $dir/@BIN@"
+@INSTALL@
 
 case ":$PATH:" in
 *":$dir:"*) ;;
 *) say "warning: $dir is not on your PATH; add it to your shell profile" ;;
 esac
 "##;
+
+/// Installs the one binary.
+const INSTALL_ONE: &str = r#"
+tar -xzf "$tmp/@BIN@.tar.gz" -C "$tmp" @BIN@ || die "archive has no @BIN@ binary"
+
+mkdir -p "$dir"
+mv "$tmp/@BIN@" "$dir/@BIN@"
+chmod +x "$dir/@BIN@"
+say "installed $dir/@BIN@"
+"#;
+
+/// Installs several binaries: the first must be in the archive, the others
+/// are installed when present.
+const INSTALL_MANY: &str = r#"
+mkdir -p "$tmp/extract"
+tar -xzf "$tmp/@BIN@.tar.gz" -C "$tmp/extract" || die "could not unpack the archive"
+[ -f "$tmp/extract/@BIN@" ] || die "archive has no @BIN@ binary"
+
+mkdir -p "$dir"
+for bin in @BINS@; do
+    [ -f "$tmp/extract/$bin" ] || continue
+    mv "$tmp/extract/$bin" "$dir/$bin"
+    chmod +x "$dir/$bin"
+    say "installed $dir/$bin"
+done
+"#;

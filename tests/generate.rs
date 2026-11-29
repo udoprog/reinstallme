@@ -156,3 +156,44 @@ fn tag_prefix() {
         Err(Error::Name(_))
     ));
 }
+
+/// mediavert's archive holds three binaries; only `mediavert` is required.
+#[test]
+fn mediavert_binaries() {
+    let script = Script::new("mediavert", "udoprog/mediavert")
+        .binaries(["mediavert", "bookvert", "audiovert"])
+        .platform(X86_64_LINUX)
+        .platform(AARCH64_MACOS);
+
+    assert_script(script, include_str!("fixtures/mediavert.sh"));
+}
+
+#[test]
+fn binaries() {
+    let base = || Script::new("trug", "udoprog/trug").platform(X86_64_LINUX);
+    let single = base().render().unwrap();
+
+    // One binary renders as `binary` does, and an empty list as the default.
+    assert_eq!(base().binaries(["trug"]).render().unwrap(), single);
+    assert_eq!(base().binaries::<[&str; 0]>([]).render().unwrap(), single);
+    assert_eq!(
+        base().binaries(["qc"]).render(),
+        base().binary("qc").render()
+    );
+
+    // The last of `binary` and `binaries` wins.
+    assert_eq!(
+        base().binaries(["a", "b"]).binary("qc").render(),
+        base().binary("qc").render()
+    );
+
+    let script = base().binaries(["trug", "trug-x"]).render().unwrap();
+    assert!(script.contains("prebuilt trug (`trug`, `trug-x`) into"));
+    assert!(script.contains("for bin in trug trug-x; do\n"));
+    assert!(script.contains("die \"archive has no trug binary\""));
+
+    assert!(matches!(
+        base().binaries(["trug", "a b"]).render(),
+        Err(Error::Name(_))
+    ));
+}

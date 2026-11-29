@@ -34,6 +34,10 @@ module's `dir` in `dist`.
   `{ note = [...], hint = "..." }` gives the header lines and the error
   hint.
 * `binary`: the installed binary, when it is not named after the project.
+* `binaries`: the binaries installed, when the release archive holds
+  several, like `["mediavert", "bookvert", "audiovert"]`. The first must be
+  in the archive; the others are installed when present. Not together with
+  `binary`.
 * `detect`: operating systems to recognise without a release for them.
 * `os_note`: a note added to the error for unsupported operating systems.
 * `asset_prefix`: only pick release assets prefixed with `<name>-`.

@@ -31,6 +31,10 @@
 //!   `{ note = [...], hint = "..." }` gives the header lines and the error
 //!   hint.
 //! * `binary`: the installed binary, when it is not named after the project.
+//! * `binaries`: the binaries installed, when the release archive holds
+//!   several, like `["mediavert", "bookvert", "audiovert"]`. The first must be
+//!   in the archive; the others are installed when present. Not together with
+//!   `binary`.
 //! * `detect`: operating systems to recognise without a release for them.
 //! * `os_note`: a note added to the error for unsupported operating systems.
 //! * `asset_prefix`: only pick release assets prefixed with `<name>-`.
@@ -68,6 +72,7 @@ const KEYS: &[&str] = &[
     "version",
     "windows",
     "binary",
+    "binaries",
     "detect",
     "os_note",
     "asset_prefix",
@@ -89,6 +94,8 @@ struct Config {
     windows: Option<Value>,
     #[musli(default)]
     binary: Option<String>,
+    #[musli(default)]
+    binaries: Option<Vec<String>>,
     #[musli(default)]
     detect: Vec<String>,
     #[musli(default)]
@@ -213,8 +220,15 @@ pub fn render(input: &Input) -> Result<String, String> {
         .windows(windows)
         .asset_prefix(config.asset_prefix);
 
-    if let Some(binary) = config.binary {
-        script = script.binary(binary);
+    match (config.binary, config.binaries) {
+        (Some(_), Some(_)) => {
+            return Err(String::from(
+                "invalid config: `binary` and `binaries` cannot both be set",
+            ));
+        }
+        (Some(binary), None) => script = script.binary(binary),
+        (None, Some(binaries)) => script = script.binaries(binaries),
+        (None, None) => {}
     }
 
     if let Some(prefix) = config.tag_prefix {

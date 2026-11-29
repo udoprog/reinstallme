@@ -21,13 +21,14 @@ hand-edited copy.
 * **Pure.** Rendering does no I/O and the default build has no
   dependencies, so it runs anywhere, including inside a wasm module.
 * **Configurable where projects differ.** The supported platforms, the
-  release tag format, the binary name and the Windows note.
+  release tag format, the binaries installed and the Windows note.
 * **Conventional.** The script installs into
   `${<PROJECT>_INSTALL_DIR:-$HOME/.local/bin}` and `<PROJECT>_VERSION` pins
   a release.
 
 Releases are expected to carry archives named
-`<name>-<version>-<arch>-<os>.tar.gz` with the binary at the archive root.
+`<name>-<version>-<arch>-<os>.tar.gz` with the binaries at the archive
+root.
 Their tags are the bare version (`0.1.4`, `v0.1.4`, `2026-05-04`) or the
 version prefixed with the project's name (`trug-0.1.4`), as tagged for a
 crate in a workspace; releases of other crates in the same repository are

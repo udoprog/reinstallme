@@ -148,3 +148,36 @@ fn custom_windows_and_options() {
     assert!(script.contains("# No Windows.\n"));
     assert!(script.contains("does not support Windows; use WSL"));
 }
+
+#[test]
+fn binaries() {
+    let input = parse(
+        r#"{
+            "config": {
+                "name": "mediavert",
+                "repo": "udoprog/mediavert",
+                "platforms": ["x86_64-linux", "aarch64-macos"],
+                "binaries": ["mediavert", "bookvert", "audiovert"]
+            }
+        }"#,
+    );
+
+    let script = render(&input).unwrap();
+    assert!(script.contains("for bin in mediavert bookvert audiovert; do\n"));
+    assert!(script.contains("die \"archive has no mediavert binary\""));
+
+    let input = parse(
+        r#"{
+            "config": {
+                "name": "mediavert",
+                "repo": "udoprog/mediavert",
+                "platforms": ["x86_64-linux"],
+                "binary": "mediavert",
+                "binaries": ["mediavert", "bookvert"]
+            }
+        }"#,
+    );
+
+    let error = render(&input).unwrap_err();
+    assert!(error.contains("`binaries`"), "{error}");
+}
