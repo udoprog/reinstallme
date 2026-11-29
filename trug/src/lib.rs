@@ -28,6 +28,8 @@
 //! * `detect`: operating systems to recognise without a release for them.
 //! * `os_note`: a note added to the error for unsupported operating systems.
 //! * `asset_prefix`: only pick release assets prefixed with `<name>-`.
+//! * `tag_prefix`: the name release tags may be prefixed with, as in
+//!   `<tag_prefix>-0.1.4`. Defaults to `name`.
 //!
 //! `name` and `repo` are required when the build has no Rust app.
 //!
@@ -54,6 +56,7 @@ const KEYS: &[&str] = &[
     "detect",
     "os_note",
     "asset_prefix",
+    "tag_prefix",
 ];
 
 #[derive(Debug, Decode)]
@@ -77,6 +80,8 @@ struct Config {
     os_note: Option<String>,
     #[musli(default)]
     asset_prefix: bool,
+    #[musli(default)]
+    tag_prefix: Option<String>,
 }
 
 /// The table form of `windows`.
@@ -195,6 +200,10 @@ pub fn render(input: &Input) -> Result<String, String> {
 
     if let Some(binary) = config.binary {
         script = script.binary(binary);
+    }
+
+    if let Some(prefix) = config.tag_prefix {
+        script = script.tag_prefix(prefix);
     }
 
     if let Some(note) = config.os_note {

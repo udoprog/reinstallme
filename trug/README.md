@@ -29,6 +29,8 @@ in `dist`.
 * `detect`: operating systems to recognise without a release for them.
 * `os_note`: a note added to the error for unsupported operating systems.
 * `asset_prefix`: only pick release assets prefixed with `<name>-`.
+* `tag_prefix`: the name release tags may be prefixed with, as in
+  `<tag_prefix>-0.1.4`. Defaults to `name`.
 
 `name` and `repo` are required when the build has no Rust app; the error
 names the missing key.

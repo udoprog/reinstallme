@@ -128,3 +128,31 @@ fn dashed_name_env() {
     assert!(script.contains("${MY_TOOL_INSTALL_DIR:-$HOME/.local/bin}"));
     assert!(script.contains("https://someone.github.io/my-tool/install.sh"));
 }
+
+#[test]
+fn tag_prefix() {
+    let script = Script::new("trug", "udoprog/trug")
+        .platform(X86_64_LINUX)
+        .render()
+        .unwrap();
+
+    assert!(script.contains("tag ~ /^trug-v?[0-9]/"));
+    assert!(script.contains("    trug-*) set -- \"$version\" ;;\n"));
+    assert!(script.contains("    *) set -- \"trug-$version\" \"$version\" ;;\n"));
+
+    let script = Script::new("trug", "udoprog/trug")
+        .platform(X86_64_LINUX)
+        .tag_prefix("trug-cli")
+        .render()
+        .unwrap();
+
+    assert!(script.contains("tag ~ /^trug-cli-v?[0-9]/"));
+
+    assert!(matches!(
+        Script::new("trug", "udoprog/trug")
+            .platform(X86_64_LINUX)
+            .tag_prefix("a b")
+            .render(),
+        Err(Error::Name(_))
+    ));
+}

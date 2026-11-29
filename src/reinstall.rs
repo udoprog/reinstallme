@@ -1,14 +1,17 @@
 //! Replace the running binary with the latest GitHub release, for an app's
 //! `update` subcommand.
 //!
-//! It reads the latest release of a repository, compares its tag with the
+//! It reads the newest release of a repository, compares its tag with the
 //! running version, downloads the archive for this platform
 //! (`<name>-<version>-<arch>-<os>.tar.gz`, `.zip` on Windows, binary at the
 //! root) and renames the new binary over the running one. On Windows the
 //! running executable is first moved aside to `<name>.old.exe`.
 //!
 //! Tags may be semantic versions (`1.2.3`, `v1.2.3`) or dated (`2026-05-04`,
-//! `2026-05-04-1`), see [`is_newer`].
+//! `2026-05-04-1`), see [`is_newer`], optionally prefixed with the app's name
+//! (`trug-1.2.3`) as tagged for a crate in a workspace. Releases whose tags
+//! are not versions, like other crates' (`trug-module-0.1.1`), drafts and
+//! pre-releases are skipped.
 //!
 //! Networking is blocking; async apps call it from
 //! `tokio::task::spawn_blocking` or similar.
@@ -129,21 +132,69 @@ fn parse_version(version: &str) -> Option<Vec<u64>> {
     Some(parts)
 }
 
+/// The version a release tag names: the tag without a leading `<prefix>-`
+/// when a version follows it, and without a leading `v`.
+pub fn tag_version<'a>(tag: &'a str, prefix: &str) -> &'a str {
+    let tag = strip_tag_prefix(tag, prefix).unwrap_or(tag);
+    tag.strip_prefix('v').unwrap_or(tag)
+}
+
+fn strip_tag_prefix<'a>(tag: &'a str, prefix: &str) -> Option<&'a str> {
+    tag.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .filter(|rest| parse_version(rest).is_some())
+}
+
+/// The newest of `releases` tagged `<prefix>-<version>`, or when there are
+/// none, the newest tagged with a bare version. Drafts and pre-releases are
+/// skipped, and the first wins a tie.
+pub fn latest<'a>(releases: &'a [Release], prefix: &str) -> Option<&'a Release> {
+    let mut prefixed: Option<(&Release, Vec<u64>)> = None;
+    let mut bare: Option<(&Release, Vec<u64>)> = None;
+
+    for release in releases {
+        if release.draft || release.prerelease {
+            continue;
+        }
+
+        let (best, version) = match strip_tag_prefix(&release.tag_name, prefix) {
+            Some(version) => (&mut prefixed, version),
+            None => (&mut bare, release.tag_name.as_str()),
+        };
+
+        let Some(version) = parse_version(version) else {
+            continue;
+        };
+
+        if best.as_ref().is_none_or(|(_, best)| version > *best) {
+            *best = Some((release, version));
+        }
+    }
+
+    prefixed.or(bare).map(|(release, _)| release)
+}
+
 /// A GitHub release, as the releases API returns it.
 #[derive(Debug, Clone, Deserialize)]
 #[non_exhaustive]
 pub struct Release {
-    /// The release's tag, like `v1.2.3` or `2026-05-04`.
+    /// The release's tag, like `v1.2.3`, `trug-1.2.3` or `2026-05-04`.
     pub tag_name: String,
+    /// Whether the release is a draft.
+    #[serde(default)]
+    pub draft: bool,
+    /// Whether the release is a pre-release.
+    #[serde(default)]
+    pub prerelease: bool,
     /// Files attached to the release.
     #[serde(default)]
     pub assets: Vec<Asset>,
 }
 
 impl Release {
-    /// The tag without a leading `v`.
-    pub fn version(&self) -> &str {
-        self.tag_name.strip_prefix('v').unwrap_or(&self.tag_name)
+    /// The version the tag names, see [`tag_version`].
+    pub fn version(&self, prefix: &str) -> &str {
+        tag_version(&self.tag_name, prefix)
     }
 
     /// The archive of `name` for `platform`.
@@ -211,6 +262,11 @@ pub enum Error {
     },
     /// Releases are not built for the platform this binary runs on.
     UnsupportedPlatform,
+    /// The repository has no release whose tag is a version.
+    NoRelease {
+        /// The repository.
+        repo: String,
+    },
     /// The latest release has no archive for this platform.
     NoAsset {
         /// The release's version.
@@ -244,6 +300,7 @@ impl fmt::Display for Error {
                 write!(f, "{}: no {binary} in the archive", path.display())
             }
             Error::UnsupportedPlatform => write!(f, "no prebuilt releases for this platform"),
+            Error::NoRelease { repo } => write!(f, "{repo} has no versioned release"),
             Error::NoAsset { version, platform } => {
                 write!(
                     f,
@@ -412,6 +469,7 @@ pub struct Update {
     binary: Option<String>,
     repo: String,
     current: String,
+    tag_prefix: Option<String>,
     force: bool,
     platform: Option<Platform>,
     reporter: Reporter,
@@ -426,6 +484,7 @@ impl Update {
             binary: None,
             repo: repo.to_owned(),
             current: current.to_owned(),
+            tag_prefix: None,
             force: false,
             platform: None,
             reporter: Reporter::default(),
@@ -436,6 +495,13 @@ impl Update {
     /// the project.
     pub fn binary(mut self, binary: &str) -> Self {
         self.binary = Some(binary.to_owned());
+        self
+    }
+
+    /// The name release tags may be prefixed with, as in `<prefix>-0.1.4`,
+    /// when it is not `name`.
+    pub fn tag_prefix(mut self, prefix: &str) -> Self {
+        self.tag_prefix = Some(prefix.to_owned());
         self
     }
 
@@ -458,7 +524,7 @@ impl Update {
         self
     }
 
-    /// Look up the latest release and whether it should be installed.
+    /// Look up the newest release and whether it should be installed.
     ///
     /// Refuses to replace an executable a package manager or installer owns:
     /// under `/usr` (but not `/usr/local`) on Unix, under `Program Files` on
@@ -484,15 +550,22 @@ impl Update {
             .build()
             .map_err(Error::Client)?;
 
-        let url = format!("https://api.github.com/repos/{}/releases/latest", self.repo);
+        let url = format!(
+            "https://api.github.com/repos/{}/releases?per_page=100",
+            self.repo
+        );
         let body = get(&client, &url)?.bytes().map_err(|source| Error::Http {
             url: url.clone(),
             source,
         })?;
-        let release: Release =
+        let releases: Vec<Release> =
             serde_json::from_slice(&body).map_err(|source| Error::Json { url, source })?;
 
-        let latest = release.version();
+        let prefix = self.tag_prefix.as_deref().unwrap_or(&self.name);
+        let release = latest(&releases, prefix).ok_or_else(|| Error::NoRelease {
+            repo: self.repo.clone(),
+        })?;
+        let latest = release.version(prefix);
 
         if !self.force {
             match is_newer(latest, &self.current) {
@@ -763,6 +836,8 @@ mod tests {
     fn release(names: &[&str]) -> Release {
         Release {
             tag_name: "v0.2.0".into(),
+            draft: false,
+            prerelease: false,
             assets: names
                 .iter()
                 .map(|n| Asset {
@@ -804,6 +879,75 @@ mod tests {
     }
 
     #[test]
+    fn strips_tag_prefixes() {
+        assert_eq!(tag_version("trug-0.1.4", "trug"), "0.1.4");
+        assert_eq!(tag_version("trug-v0.1.4", "trug"), "0.1.4");
+        assert_eq!(tag_version("v0.1.4", "trug"), "0.1.4");
+        assert_eq!(tag_version("0.1.4", "trug"), "0.1.4");
+        assert_eq!(tag_version("trug-2026-05-04", "trug"), "2026-05-04");
+        assert_eq!(tag_version("2026-05-04", "trug"), "2026-05-04");
+        assert_eq!(
+            tag_version("trug-module-0.1.1", "trug"),
+            "trug-module-0.1.1"
+        );
+        assert_eq!(tag_version("trug-module-0.1.1", "trug-module"), "0.1.1");
+        assert_eq!(tag_version("trugx-0.1.4", "trug"), "trugx-0.1.4");
+        assert!(is_newer(tag_version("trug-0.1.4", "trug"), "0.1.3").unwrap());
+    }
+
+    fn releases(tags: &[(&str, bool)]) -> Vec<Release> {
+        tags.iter()
+            .map(|&(tag, prerelease)| Release {
+                tag_name: tag.into(),
+                draft: false,
+                prerelease,
+                assets: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn latest_tag<'a>(releases: &'a [Release], prefix: &str) -> Option<&'a str> {
+        latest(releases, prefix).map(|r| r.tag_name.as_str())
+    }
+
+    #[test]
+    fn picks_the_latest_prefixed_release() {
+        let list = releases(&[
+            ("trug-module-0.1.1", false),
+            ("trug-0.2.0-pre1", true),
+            ("trug-0.1.4", false),
+            ("nightly", false),
+            ("0.1.3", false),
+            ("v0.1.2", false),
+        ]);
+
+        assert_eq!(latest_tag(&list, "trug"), Some("trug-0.1.4"));
+        assert_eq!(latest_tag(&list, "trug-module"), Some("trug-module-0.1.1"));
+        assert_eq!(latest_tag(&list, "other"), Some("0.1.3"));
+
+        let list = releases(&[("0.1.5", false), ("trug-0.1.4", false)]);
+        assert_eq!(latest_tag(&list, "trug"), Some("trug-0.1.4"));
+    }
+
+    #[test]
+    fn picks_the_latest_bare_release() {
+        let list = releases(&[("0.1.3", false), ("v0.1.4", false), ("0.1.2", false)]);
+        assert_eq!(latest_tag(&list, "trug"), Some("v0.1.4"));
+
+        let list = releases(&[("2026-05-04", false), ("2026-05-04-1", false)]);
+        assert_eq!(latest_tag(&list, "kick"), Some("2026-05-04-1"));
+
+        let mut list = releases(&[("trug-module-0.1.1", false), ("nightly", false)]);
+        assert_eq!(latest_tag(&list, "trug"), None);
+
+        list.push(Release {
+            draft: true,
+            ..releases(&[("trug-0.1.4", false)]).remove(0)
+        });
+        assert_eq!(latest_tag(&list, "trug"), None);
+    }
+
+    #[test]
     fn names_platform_archives() {
         let suffix = |arch, os| Platform::new(arch, os).archive_suffix();
         assert_eq!(suffix(Arch::X86_64, Os::Linux), "-x86_64-linux.tar.gz");
@@ -828,7 +972,7 @@ mod tests {
                 .map(|a| a.name.as_str())
         };
 
-        assert_eq!(release.version(), "0.2.0");
+        assert_eq!(release.version("trug"), "0.2.0");
         assert_eq!(
             name(Arch::X86_64, Os::Linux),
             Some("trug-0.2.0-x86_64-linux.tar.gz")
@@ -847,9 +991,10 @@ mod tests {
 
     #[test]
     fn parses_the_releases_api() {
-        let json = br#"{"tag_name":"2026-05-04","assets":[{"name":"wolo-2026-05-04-x86_64-linux.tar.gz","browser_download_url":"https://example.com/a","size":1}],"draft":false}"#;
-        let release: Release = serde_json::from_slice(json).unwrap();
-        assert_eq!(release.version(), "2026-05-04");
+        let json = br#"[{"tag_name":"2026-05-04","assets":[{"name":"wolo-2026-05-04-x86_64-linux.tar.gz","browser_download_url":"https://example.com/a","size":1}],"draft":false,"prerelease":false}]"#;
+        let releases: Vec<Release> = serde_json::from_slice(json).unwrap();
+        let release = latest(&releases, "wolo").unwrap();
+        assert_eq!(release.version("wolo"), "2026-05-04");
         assert!(
             release
                 .asset("wolo", Platform::new(Arch::X86_64, Os::Linux))

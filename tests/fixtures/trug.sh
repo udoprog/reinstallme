@@ -74,22 +74,53 @@ pick_asset() {
         head -n 1
 }
 
+# Picks the newest release's tag from release list JSON on stdin, skipping
+# pre-releases: the first tagged trug-<version>, or when there is none,
+# the first tagged with a bare version. Other packages' releases are skipped.
+pick_tag() {
+    grep -o -e '"tag_name": *"[^"]*"' -e '"prerelease": *[a-z]*' |
+        awk -F '"' '
+            $2 == "tag_name" { tag = $4 }
+            $2 != "prerelease" || $3 !~ /false/ { next }
+            tag ~ /^trug-v?[0-9]/ { print tag; found = 1; exit }
+            bare == "" && tag ~ /^v?[0-9]/ { bare = tag }
+            END { if (!found && bare != "") print bare }
+        '
+}
+
 # main
 command -v tar >/dev/null 2>&1 || die "need tar"
+command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || die "need curl or wget"
 
 platform=$(detect_platform)
 dir=${TRUG_INSTALL_DIR:-$HOME/.local/bin}
+version=${TRUG_VERSION:-}
 
-if [ -n "${TRUG_VERSION:-}" ]; then
-    release_url="$api/tags/$TRUG_VERSION"
+if [ -n "$version" ]; then
+    say "looking up release $version"
+
+    # A bare version may be tagged with the prefix or without it.
+    case "$version" in
+    trug-*) set -- "$version" ;;
+    *) set -- "trug-$version" "$version" ;;
+    esac
 else
-    release_url="$api/latest"
+    say "looking up the latest release"
+    releases=$(fetch "$api?per_page=100") || die "could not read $api"
+    tag=$(printf '%s\n' "$releases" | pick_tag) || true
+    [ -n "$tag" ] || die "no release of trug found in $repo"
+    set -- "$tag"
 fi
 
-say "looking up release ${TRUG_VERSION:-latest}"
-release=$(fetch "$release_url") || die "could not read $release_url"
+release=
+for tag in "$@"; do
+    release=$(fetch "$api/tags/$tag" 2>/dev/null) && break
+    release=
+done
+
+[ -n "$release" ] || die "could not read release ${version:-$tag} from $api/tags"
 url=$(printf '%s\n' "$release" | pick_asset "$platform") || true
-[ -n "$url" ] || die "no prebuilt trug for $platform in release ${TRUG_VERSION:-latest}"
+[ -n "$url" ] || die "no prebuilt trug for $platform in release $tag"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM

@@ -21,6 +21,10 @@
 //!
 //! Releases are expected to carry archives named
 //! `<name>-<version>-<arch>-<os>.tar.gz` with the binary at the archive root.
+//! Their tags are the bare version (`0.1.4`, `v0.1.4`, `2026-05-04`) or the
+//! version prefixed with the project's name (`trug-0.1.4`), as tagged for a
+//! crate in a workspace; releases of other crates in the same repository are
+//! skipped.
 //!
 //! With the `reinstall` feature, [`reinstall`](crate::reinstall) replaces a
 //! running binary with the latest of those releases, for an app's own
@@ -205,6 +209,7 @@ pub struct Script {
     windows: Option<Windows>,
     os_note: Option<String>,
     asset_prefix: bool,
+    tag_prefix: Option<String>,
 }
 
 impl Script {
@@ -223,6 +228,7 @@ impl Script {
             windows: Some(Windows::default()),
             os_note: None,
             asset_prefix: false,
+            tag_prefix: None,
         }
     }
 
@@ -272,10 +278,18 @@ impl Script {
         self
     }
 
+    /// The name release tags may be prefixed with, as in `<prefix>-0.1.4`,
+    /// when it is not the project's name.
+    pub fn tag_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.tag_prefix = Some(prefix.into());
+        self
+    }
+
     /// Render the `install.sh` script.
     pub fn render(&self) -> Result<String, Error> {
         let name = checked(&self.name, false)?;
         let binary = checked(self.binary.as_deref().unwrap_or(name), false)?;
+        let prefix = checked(self.tag_prefix.as_deref().unwrap_or(name), false)?;
 
         let (owner, repo_name) = self
             .repo
@@ -405,6 +419,7 @@ impl Script {
             .trim_start_matches('\n')
             .replace("@ASSET@", &asset)
             .replace("@ENV@", &env)
+            .replace("@PREFIX@", prefix)
             .replace("@BIN@", binary);
 
         out.push_str(&tail);
@@ -476,22 +491,53 @@ pick_asset() {
         head -n 1
 }
 
+# Picks the newest release's tag from release list JSON on stdin, skipping
+# pre-releases: the first tagged @PREFIX@-<version>, or when there is none,
+# the first tagged with a bare version. Other packages' releases are skipped.
+pick_tag() {
+    grep -o -e '"tag_name": *"[^"]*"' -e '"prerelease": *[a-z]*' |
+        awk -F '"' '
+            $2 == "tag_name" { tag = $4 }
+            $2 != "prerelease" || $3 !~ /false/ { next }
+            tag ~ /^@PREFIX@-v?[0-9]/ { print tag; found = 1; exit }
+            bare == "" && tag ~ /^v?[0-9]/ { bare = tag }
+            END { if (!found && bare != "") print bare }
+        '
+}
+
 # main
 command -v tar >/dev/null 2>&1 || die "need tar"
+command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || die "need curl or wget"
 
 platform=$(detect_platform)
 dir=${@ENV@_INSTALL_DIR:-$HOME/.local/bin}
+version=${@ENV@_VERSION:-}
 
-if [ -n "${@ENV@_VERSION:-}" ]; then
-    release_url="$api/tags/$@ENV@_VERSION"
+if [ -n "$version" ]; then
+    say "looking up release $version"
+
+    # A bare version may be tagged with the prefix or without it.
+    case "$version" in
+    @PREFIX@-*) set -- "$version" ;;
+    *) set -- "@PREFIX@-$version" "$version" ;;
+    esac
 else
-    release_url="$api/latest"
+    say "looking up the latest release"
+    releases=$(fetch "$api?per_page=100") || die "could not read $api"
+    tag=$(printf '%s\n' "$releases" | pick_tag) || true
+    [ -n "$tag" ] || die "no release of @BIN@ found in $repo"
+    set -- "$tag"
 fi
 
-say "looking up release ${@ENV@_VERSION:-latest}"
-release=$(fetch "$release_url") || die "could not read $release_url"
+release=
+for tag in "$@"; do
+    release=$(fetch "$api/tags/$tag" 2>/dev/null) && break
+    release=
+done
+
+[ -n "$release" ] || die "could not read release ${version:-$tag} from $api/tags"
 url=$(printf '%s\n' "$release" | pick_asset "$platform") || true
-[ -n "$url" ] || die "no prebuilt @BIN@ for $platform in release ${@ENV@_VERSION:-latest}"
+[ -n "$url" ] || die "no prebuilt @BIN@ for $platform in release $tag"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM

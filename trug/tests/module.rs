@@ -120,12 +120,14 @@ fn custom_windows_and_options() {
                 "os_note": "wolo requires Linux",
                 "windows": "none",
                 "version": "dated",
-                "asset_prefix": true
+                "asset_prefix": true,
+                "tag_prefix": "wolo-cli"
             }
         }"#,
     );
 
     let script = render(&input).unwrap();
+    assert!(script.contains("tag ~ /^wolo-cli-v?[0-9]/"));
     assert!(script.contains("Darwin) os=macos"));
     assert!(script.contains("(wolo requires Linux)"));
     assert!(!script.contains("Windows"));
