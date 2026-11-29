@@ -1,0 +1,144 @@
+#![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+
+use reinstallme_trug::render;
+use trug_module::Input;
+
+fn parse(json: &str) -> Input {
+    serde_json::from_str(json).unwrap()
+}
+
+fn assert_script(actual: &str, expected: &str) {
+    for (n, (a, e)) in actual.lines().zip(expected.lines()).enumerate() {
+        assert_eq!(a, e, "line {}", n + 1);
+    }
+
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn trug_site() {
+    let input = parse(
+        r#"{
+            "config": {
+                "name": "trug",
+                "repo": "udoprog/trug",
+                "platforms": ["x86_64-linux", "aarch64-macos"],
+                "version": "semver",
+                "windows": "zip"
+            },
+            "package": null,
+            "release": true
+        }"#,
+    );
+
+    assert_script(&render(&input).unwrap(), include_str!("fixtures/trug.sh"));
+}
+
+#[test]
+fn defaults_from_package() {
+    let input = parse(
+        r#"{
+            "config": { "platforms": ["x86_64-linux", "aarch64-macos"] },
+            "package": { "name": "trug", "version": "0.1.3", "repository": "https://github.com/udoprog/trug" },
+            "release": false
+        }"#,
+    );
+
+    assert_script(&render(&input).unwrap(), include_str!("fixtures/trug.sh"));
+}
+
+#[test]
+fn missing_name() {
+    let input = parse(
+        r#"{ "config": { "repo": "udoprog/trug", "platforms": ["x86_64-linux"] }, "package": null }"#,
+    );
+
+    let error = render(&input).unwrap_err();
+    assert!(error.contains("`name`"), "{error}");
+}
+
+#[test]
+fn missing_repo() {
+    let input = parse(
+        r#"{ "config": { "name": "trug", "platforms": ["x86_64-linux"] }, "package": null }"#,
+    );
+    let error = render(&input).unwrap_err();
+    assert!(error.contains("`repo`"), "{error}");
+
+    let input = parse(
+        r#"{
+            "config": { "platforms": ["x86_64-linux"] },
+            "package": { "name": "trug", "version": "0.1.3", "repository": "https://gitlab.com/udoprog/trug" }
+        }"#,
+    );
+    let error = render(&input).unwrap_err();
+    assert!(error.contains("`repo`"), "{error}");
+}
+
+#[test]
+fn missing_platforms() {
+    let input = parse(r#"{ "config": { "name": "trug", "repo": "udoprog/trug" } }"#);
+    let error = render(&input).unwrap_err();
+    assert!(error.contains("`platforms`"), "{error}");
+}
+
+#[test]
+fn invalid_values() {
+    for (config, key) in [
+        (r#""platforms": ["x86_64-plan9"]"#, "x86_64-plan9"),
+        (
+            r#""platforms": ["x86_64-linux"], "version": "calver""#,
+            "calver",
+        ),
+        (r#""platforms": ["x86_64-linux"], "windows": "msi""#, "msi"),
+        (
+            r#""platforms": ["x86_64-linux"], "colour": "red""#,
+            "colour",
+        ),
+    ] {
+        let input = parse(&format!(
+            r#"{{ "config": {{ "name": "trug", "repo": "udoprog/trug", {config} }} }}"#
+        ));
+        let error = render(&input).unwrap_err();
+        assert!(error.contains(key), "{error}");
+    }
+}
+
+#[test]
+fn custom_windows_and_options() {
+    let input = parse(
+        r#"{
+            "config": {
+                "name": "wolo",
+                "repo": "udoprog/wolo",
+                "platforms": ["x86_64-linux"],
+                "detect": ["macos"],
+                "os_note": "wolo requires Linux",
+                "windows": "none",
+                "version": "dated",
+                "asset_prefix": true
+            }
+        }"#,
+    );
+
+    let script = render(&input).unwrap();
+    assert!(script.contains("Darwin) os=macos"));
+    assert!(script.contains("(wolo requires Linux)"));
+    assert!(!script.contains("Windows"));
+    assert!(script.contains("wolo-.*-$1"));
+
+    let input = parse(
+        r#"{
+            "config": {
+                "name": "trug",
+                "repo": "udoprog/trug",
+                "platforms": ["x86_64-linux"],
+                "windows": { "note": ["No Windows."], "hint": "use WSL" }
+            }
+        }"#,
+    );
+
+    let script = render(&input).unwrap();
+    assert!(script.contains("# No Windows.\n"));
+    assert!(script.contains("does not support Windows; use WSL"));
+}

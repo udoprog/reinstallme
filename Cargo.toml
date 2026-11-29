@@ -12,6 +12,9 @@ license = "MIT OR Apache-2.0"
 keywords = ["install", "release", "update"]
 categories = ["command-line-utilities", "development-tools"]
 
+[workspace]
+members = ["trug"]
+
 [features]
 default = []
 reinstall = ["dep:flate2", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tar", "dep:zip"]
@@ -37,3 +40,9 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 
 [package.metadata.docs.rs]
 all-features = true
+
+[profile.trug-module]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
