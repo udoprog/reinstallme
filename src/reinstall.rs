@@ -15,15 +15,30 @@
 //!
 //! # Examples
 //!
-//! ```no_run
-//! use reinstallme::reinstall::{Check, Update};
+//! Progress is reported through a [`Reporter`], silent by default, so an app
+//! can show it in its own style: printed lines, a progress bar, its own
+//! logging.
 //!
-//! let update = Update::new("trug", "udoprog/trug", env!("CARGO_PKG_VERSION")).force(false);
+//! ```no_run
+//! use reinstallme::reinstall::{Check, Event, Reporter, Update};
+//!
+//! let reporter = Reporter::new(|event| match event {
+//!     Event::Downloading { name, version, .. } => println!("Downloading {name} {version}"),
+//!     Event::DownloadProgress { done, total: Some(total), .. } => {
+//!         eprint!("\r{} / {} KiB", done / 1024, total / 1024)
+//!     }
+//!     Event::Downloaded { .. } => eprintln!(),
+//!     Event::Replacing { exe } => println!("Replacing {}", exe.display()),
+//!     _ => {}
+//! });
+//!
+//! let update = Update::new("trug", "udoprog/trug", env!("CARGO_PKG_VERSION"))
+//!     .force(false)
+//!     .reporter(reporter);
 //!
 //! match update.check()? {
 //!     Check::UpToDate { current, .. } => println!("trug {current} is up to date"),
 //!     Check::Available(pending) => {
-//!         println!("Downloading {}", pending.asset().name);
 //!         let (from, to) = (pending.current().to_owned(), pending.latest().to_owned());
 //!         pending.install()?;
 //!         println!("trug updated from {from} to {to}");
@@ -35,14 +50,15 @@
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
 use std::env::consts::EXE_SUFFIX;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -259,6 +275,129 @@ impl std::error::Error for Error {
     }
 }
 
+/// A step of [`Pending::install`], sent to a [`Reporter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event<'a> {
+    /// The download of the archive started. `total` is its size in bytes when
+    /// the server says.
+    Downloading {
+        /// The app's name.
+        name: &'a str,
+        /// The version being downloaded.
+        version: &'a str,
+        /// The size of the archive in bytes, if known.
+        total: Option<u64>,
+    },
+    /// Bytes of the archive received so far. Sent at most about ten times a
+    /// second, and once more when the download ends.
+    DownloadProgress {
+        /// The app's name.
+        name: &'a str,
+        /// Bytes received so far.
+        done: u64,
+        /// The size of the archive in bytes, if known.
+        total: Option<u64>,
+    },
+    /// The archive was downloaded.
+    Downloaded {
+        /// The app's name.
+        name: &'a str,
+        /// The version downloaded.
+        version: &'a str,
+    },
+    /// The binary is being extracted from the archive.
+    Extracting {
+        /// The app's name.
+        name: &'a str,
+    },
+    /// The new binary is being renamed over the executable `exe`.
+    Replacing {
+        /// The executable being replaced.
+        exe: &'a Path,
+    },
+}
+
+type Callback = dyn Fn(&Event<'_>) + Send + Sync;
+
+/// Where [`Event`]s go; [`Reporter::default`] drops them.
+#[derive(Clone, Default)]
+pub struct Reporter(Option<Arc<Callback>>);
+
+impl Reporter {
+    /// A reporter calling `callback` with each event.
+    pub fn new(callback: impl Fn(&Event<'_>) + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(callback)))
+    }
+
+    /// Send `event` to the callback, if any.
+    pub fn emit(&self, event: &Event<'_>) {
+        if let Some(callback) = &self.0 {
+            callback(event);
+        }
+    }
+}
+
+impl fmt::Debug for Reporter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Reporter(..)"
+        } else {
+            "Reporter(silent)"
+        })
+    }
+}
+
+/// How often [`Event::DownloadProgress`] is sent at most.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Copy the download of `name` `version` from `from` to `to`, reporting
+/// [`Event::Downloading`], throttled [`Event::DownloadProgress`] and
+/// [`Event::Downloaded`]. Returns the bytes copied.
+fn download(
+    reporter: &Reporter,
+    name: &str,
+    version: &str,
+    total: Option<u64>,
+    from: &mut impl Read,
+    to: &mut impl Write,
+) -> io::Result<u64> {
+    reporter.emit(&Event::Downloading {
+        name,
+        version,
+        total,
+    });
+
+    let mut buf = [0u8; 64 * 1024];
+    let mut done = 0u64;
+    let mut last = Instant::now();
+
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+
+        let chunk = buf
+            .get(..n)
+            .ok_or_else(|| io::Error::other("read more than the buffer holds"))?;
+        to.write_all(chunk)?;
+        done = done.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+
+        if last.elapsed() >= PROGRESS_INTERVAL {
+            last = Instant::now();
+            reporter.emit(&Event::DownloadProgress { name, done, total });
+        }
+    }
+
+    to.flush()?;
+    reporter.emit(&Event::DownloadProgress { name, done, total });
+    reporter.emit(&Event::Downloaded { name, version });
+    Ok(done)
+}
+
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
     move |source| Error::Io {
         path: path.to_owned(),
@@ -275,6 +414,7 @@ pub struct Update {
     current: String,
     force: bool,
     platform: Option<Platform>,
+    reporter: Reporter,
 }
 
 impl Update {
@@ -288,6 +428,7 @@ impl Update {
             current: current.to_owned(),
             force: false,
             platform: None,
+            reporter: Reporter::default(),
         }
     }
 
@@ -308,6 +449,12 @@ impl Update {
     /// Install the archive of another platform than the current one.
     pub fn platform(mut self, platform: Platform) -> Self {
         self.platform = Some(platform);
+        self
+    }
+
+    /// Where [`Pending::install`] reports its progress; silent by default.
+    pub fn reporter(mut self, reporter: Reporter) -> Self {
+        self.reporter = reporter;
         self
     }
 
@@ -383,6 +530,7 @@ impl Update {
             latest: latest.to_owned(),
             asset,
             exe,
+            reporter: self.reporter.clone(),
         }))
     }
 }
@@ -411,6 +559,7 @@ pub struct Pending {
     latest: String,
     asset: Asset,
     exe: PathBuf,
+    reporter: Reporter,
 }
 
 impl Pending {
@@ -435,7 +584,8 @@ impl Pending {
     }
 
     /// Download the archive and replace the running executable with the
-    /// binary in it.
+    /// binary in it, reporting each step to the [`Reporter`] given to
+    /// [`Update::reporter`].
     pub fn install(self) -> Result<(), Error> {
         let dir = self.exe.parent().ok_or_else(|| Error::Io {
             path: self.exe.clone(),
@@ -463,12 +613,23 @@ impl Pending {
         let archive = work.join(format!("archive.{ext}"));
         let url = &self.asset.browser_download_url;
         let mut response = get(&self.client, url)?;
+        let total = response.content_length();
         let mut file = File::create(&archive).map_err(io_error(&archive))?;
-        io::copy(&mut response, &mut file).map_err(io_error(&archive))?;
+        download(
+            &self.reporter,
+            &self.name,
+            &self.latest,
+            total,
+            &mut response,
+            &mut file,
+        )
+        .map_err(io_error(&archive))?;
         drop(file);
 
         let new = work.join(&self.binary);
+        self.reporter.emit(&Event::Extracting { name: &self.name });
         extract(&archive, &self.binary, &new)?;
+        self.reporter.emit(&Event::Replacing { exe: &self.exe });
         replace(&new, &self.exe)
     }
 }
@@ -767,6 +928,82 @@ mod tests {
         assert!(matches!(error, Error::MissingBinary { .. }), "{error}");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn download_reports_progress_in_order() {
+        use std::sync::Mutex;
+
+        #[derive(Debug, PartialEq)]
+        enum Seen {
+            Downloading(String, String, Option<u64>),
+            Progress(u64, Option<u64>),
+            Downloaded(String, String),
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let reporter = Reporter::new({
+            let seen = seen.clone();
+            move |event| {
+                let event = match *event {
+                    Event::Downloading {
+                        name,
+                        version,
+                        total,
+                    } => Seen::Downloading(name.into(), version.into(), total),
+                    Event::DownloadProgress { done, total, .. } => Seen::Progress(done, total),
+                    Event::Downloaded { name, version } => {
+                        Seen::Downloaded(name.into(), version.into())
+                    }
+                    _ => return,
+                };
+                seen.lock().unwrap().push(event);
+            }
+        });
+
+        let data = alloc::vec![7u8; 200 * 1024];
+        let mut out = Vec::new();
+        let n = download(
+            &reporter,
+            "trug",
+            "0.2.0",
+            Some(200 * 1024),
+            &mut &data[..],
+            &mut out,
+        )
+        .unwrap();
+
+        assert_eq!(n, 200 * 1024);
+        assert_eq!(out, data);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.first(),
+            Some(&Seen::Downloading(
+                "trug".into(),
+                "0.2.0".into(),
+                Some(200 * 1024)
+            ))
+        );
+        assert_eq!(
+            seen.last(),
+            Some(&Seen::Downloaded("trug".into(), "0.2.0".into()))
+        );
+        assert_eq!(
+            seen.get(seen.len() - 2),
+            Some(&Seen::Progress(200 * 1024, Some(200 * 1024)))
+        );
+        assert!(
+            seen[1..seen.len() - 1]
+                .iter()
+                .all(|e| matches!(e, Seen::Progress(..)))
+        );
+    }
+
+    #[test]
+    fn silent_reporter_debug() {
+        assert_eq!(format!("{:?}", Reporter::default()), "Reporter(silent)");
+        assert_eq!(format!("{:?}", Reporter::new(|_| {})), "Reporter(..)");
     }
 
     #[test]
