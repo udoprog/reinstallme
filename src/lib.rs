@@ -1,0 +1,505 @@
+//! Give your command line tools a one-line installer.
+//!
+//! Projects that publish prebuilt release archives on GitHub usually also
+//! publish an `install.sh`, so users can install with:
+//!
+//! ```text
+//! curl -fsSL https://udoprog.github.io/<project>/install.sh | sh
+//! ```
+//!
+//! reinstallme renders that script from a small description of the project,
+//! so every project ships the same well-tested installer instead of a
+//! hand-edited copy.
+//!
+//! * **Pure.** Rendering does no I/O and has no dependencies, so it runs
+//!   anywhere, including inside a wasm module.
+//! * **Configurable where projects differ.** The supported platforms, the
+//!   release tag format, the binary name and the Windows note.
+//! * **Conventional.** The script installs into
+//!   `${<PROJECT>_INSTALL_DIR:-$HOME/.local/bin}` and `<PROJECT>_VERSION` pins
+//!   a release.
+//!
+//! Releases are expected to carry archives named
+//! `<name>-<version>-<arch>-<os>.tar.gz` with the binary at the archive root.
+//!
+//! The in-place reinstall half (an app's `update` subcommand) is planned
+//! behind the `reinstall` feature.
+//!
+//! # Examples
+//!
+//! ```
+//! use reinstallme::{Arch, Os, Platform, Script, Version};
+//!
+//! let script = Script::new("trug", "udoprog/trug")
+//!     .platform(Platform::new(Arch::X86_64, Os::Linux))
+//!     .platform(Platform::new(Arch::Aarch64, Os::Macos))
+//!     .version(Version::Semver)
+//!     .render()?;
+//!
+//! assert!(script.starts_with("#!/bin/sh\n"));
+//! # Ok::<_, reinstallme::Error>(())
+//! ```
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+/// A CPU architecture releases are built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Arch {
+    /// `x86_64`.
+    X86_64,
+    /// `aarch64`.
+    Aarch64,
+}
+
+impl Arch {
+    /// The name used in archive names.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Arch::X86_64 => "x86_64",
+            Arch::Aarch64 => "aarch64",
+        }
+    }
+}
+
+impl fmt::Display for Arch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// An operating system releases are built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Os {
+    /// `linux`.
+    Linux,
+    /// `macos`.
+    Macos,
+    /// `windows`.
+    Windows,
+}
+
+impl Os {
+    /// The name used in archive names.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Os::Linux => "linux",
+            Os::Macos => "macos",
+            Os::Windows => "windows",
+        }
+    }
+}
+
+impl fmt::Display for Os {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A platform a release archive is built for, written `<arch>-<os>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Platform {
+    /// The architecture.
+    pub arch: Arch,
+    /// The operating system.
+    pub os: Os,
+}
+
+impl Platform {
+    /// Construct a platform.
+    pub const fn new(arch: Arch, os: Os) -> Self {
+        Self { arch, os }
+    }
+}
+
+impl fmt::Display for Platform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{}", self.arch, self.os)
+    }
+}
+
+/// The format of a project's release tags, as described to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Version {
+    /// Semantic versions, like `0.1.0`.
+    #[default]
+    Semver,
+    /// Dated tags, like `2026-05-04`.
+    Dated,
+    /// Either semantic versions or dated tags.
+    Any,
+}
+
+/// How the script treats Windows, which it never installs on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Windows {
+    /// Comment lines in the script header, without the leading `# `.
+    pub note: Vec<String>,
+    /// What the error tells a Windows user to do instead. May refer to the
+    /// shell variable `$repo`.
+    pub hint: String,
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self {
+            note: alloc::vec![String::from(
+                "Windows is not supported by this script; download the zip from the releases."
+            )],
+            hint: String::from("use the zip from https://github.com/$repo/releases"),
+        }
+    }
+}
+
+/// An error raised when a [`Script`] is misconfigured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// The repository is not of the form `owner/name`.
+    Repo(String),
+    /// A name contains characters that are not safe to put in the script.
+    Name(String),
+    /// No non-Windows platforms are configured.
+    NoPlatforms,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Repo(repo) => write!(f, "repository `{repo}` is not of the form `owner/name`"),
+            Error::Name(name) => write!(
+                f,
+                "`{name}` must be non-empty ASCII alphanumerics, `-` or `_`"
+            ),
+            Error::NoPlatforms => write!(f, "no platforms the script can install on"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// The description of a project an `install.sh` is rendered from.
+#[derive(Debug, Clone)]
+pub struct Script {
+    name: String,
+    binary: Option<String>,
+    repo: String,
+    platforms: Vec<Platform>,
+    detect: Vec<Os>,
+    version: Version,
+    windows: Option<Windows>,
+    os_note: Option<String>,
+    asset_prefix: bool,
+}
+
+impl Script {
+    /// Describe the project `name`, released from the GitHub repository
+    /// `repo` (`owner/name`).
+    ///
+    /// The script is served from `https://<owner>.github.io/<name>/install.sh`.
+    pub fn new(name: impl Into<String>, repo: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            binary: None,
+            repo: repo.into(),
+            platforms: Vec::new(),
+            detect: Vec::new(),
+            version: Version::default(),
+            windows: Some(Windows::default()),
+            os_note: None,
+            asset_prefix: false,
+        }
+    }
+
+    /// The installed binary, when it is not named after the project.
+    pub fn binary(mut self, binary: impl Into<String>) -> Self {
+        self.binary = Some(binary.into());
+        self
+    }
+
+    /// Add a platform releases are built for. Windows platforms are ignored,
+    /// see [`Script::windows`].
+    pub fn platform(mut self, platform: Platform) -> Self {
+        self.platforms.push(platform);
+        self
+    }
+
+    /// Recognise `os` even though no release is built for it, so its users
+    /// get the "no prebuilt" error for their architecture.
+    pub fn detect(mut self, os: Os) -> Self {
+        self.detect.push(os);
+        self
+    }
+
+    /// The format of release tags.
+    pub fn version(mut self, version: Version) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// How Windows is handled, or `None` to not mention Windows at all.
+    pub fn windows(mut self, windows: Option<Windows>) -> Self {
+        self.windows = windows;
+        self
+    }
+
+    /// A note appended in parentheses to the error for unsupported operating
+    /// systems, like `wolo requires Linux`.
+    pub fn os_note(mut self, note: impl Into<String>) -> Self {
+        self.os_note = Some(note.into());
+        self
+    }
+
+    /// Only pick release assets prefixed with `<name>-`, for releases that
+    /// carry other archives for the same platform.
+    pub fn asset_prefix(mut self, asset_prefix: bool) -> Self {
+        self.asset_prefix = asset_prefix;
+        self
+    }
+
+    /// Render the `install.sh` script.
+    pub fn render(&self) -> Result<String, Error> {
+        let name = checked(&self.name, false)?;
+        let binary = checked(self.binary.as_deref().unwrap_or(name), false)?;
+
+        let (owner, repo_name) = self
+            .repo
+            .split_once('/')
+            .ok_or_else(|| Error::Repo(self.repo.clone()))?;
+        checked(owner, true).map_err(|_| Error::Repo(self.repo.clone()))?;
+        checked(repo_name, true).map_err(|_| Error::Repo(self.repo.clone()))?;
+
+        let platforms = self
+            .platforms
+            .iter()
+            .filter(|p| p.os != Os::Windows)
+            .map(|p| alloc::format!("{p}"))
+            .collect::<Vec<_>>();
+
+        if platforms.is_empty() {
+            return Err(Error::NoPlatforms);
+        }
+
+        let has_os =
+            |os: Os| self.platforms.iter().any(|p| p.os == os) || self.detect.contains(&os);
+
+        let env: String = name
+            .chars()
+            .map(|c| match c {
+                '-' => '_',
+                c => c.to_ascii_uppercase(),
+            })
+            .collect();
+
+        let mut out = String::new();
+        let mut line = |s: &str| {
+            out.push_str(s);
+            out.push('\n');
+        };
+
+        let described = if binary == name {
+            String::from(name)
+        } else {
+            alloc::format!("{name} (`{binary}`)")
+        };
+
+        line("#!/bin/sh");
+        line(&alloc::format!(
+            "# Installs the latest prebuilt {described} into ${{{env}_INSTALL_DIR:-$HOME/.local/bin}}."
+        ));
+        line("#");
+        line(&alloc::format!(
+            "#   curl -fsSL https://{owner}.github.io/{repo_name}/install.sh | sh"
+        ));
+        line("#");
+
+        let pins = match self.version {
+            Version::Semver => "pins a release (the tag, e.g. 0.1.0)",
+            Version::Dated => "pins a release (the dated tag, e.g. 2026-05-04)",
+            Version::Any => "pins a release tag (e.g. 0.0.7 or 2026-05-04)",
+        };
+
+        line(&alloc::format!(
+            "# {env}_VERSION {pins} instead of the latest."
+        ));
+
+        if let Some(windows) = &self.windows {
+            for note in &windows.note {
+                line(&alloc::format!("# {note}"));
+            }
+        }
+
+        line("");
+        line("set -eu");
+        line("");
+        line(&alloc::format!("repo=\"{}\"", self.repo));
+        line(HEAD_BODY.trim_start_matches('\n').trim_end_matches('\n'));
+        line(&alloc::format!("    printf '%s\\n' \"{name}-install: $*\""));
+        line("}");
+        line("");
+        line("die() {");
+        line(&alloc::format!(
+            "    printf '%s\\n' \"{name}-install: error: $*\" >&2"
+        ));
+        line(DETECT_BODY.trim_start_matches('\n').trim_end_matches('\n'));
+        line("    Linux) os=linux ;;");
+
+        if has_os(Os::Macos) {
+            line("    Darwin) os=macos ;;");
+        }
+
+        if let Some(windows) = &self.windows {
+            line(&alloc::format!(
+                "    MINGW* | MSYS* | CYGWIN*) die \"this script does not support Windows; {}\" ;;",
+                windows.hint
+            ));
+        }
+
+        let os_note = match &self.os_note {
+            Some(note) => alloc::format!(" ({note})"),
+            None => String::new(),
+        };
+
+        line(&alloc::format!(
+            "    *) die \"no prebuilt {binary} for $machine-$os{os_note}\" ;;"
+        ));
+        line("    esac");
+        line("");
+        line("    case \"$machine\" in");
+        line("    x86_64 | amd64) arch=x86_64 ;;");
+        line("    aarch64 | arm64) arch=aarch64 ;;");
+        line(&alloc::format!(
+            "    *) die \"no prebuilt {binary} for $machine-$os\" ;;"
+        ));
+        line("    esac");
+        line("");
+        line("    # The platforms releases are built for.");
+        line("    case \"$arch-$os\" in");
+        line(&alloc::format!("    {}) ;;", platforms.join(" | ")));
+        line(&alloc::format!(
+            "    *) die \"no prebuilt {binary} for $arch-$os\" ;;"
+        ));
+
+        let asset = if self.asset_prefix {
+            alloc::format!("{name}-.*-")
+        } else {
+            String::from("-")
+        };
+
+        let tail = TAIL
+            .trim_start_matches('\n')
+            .replace("@ASSET@", &asset)
+            .replace("@ENV@", &env)
+            .replace("@BIN@", binary);
+
+        out.push_str(&tail);
+        Ok(out)
+    }
+}
+
+fn checked(name: &str, dot: bool) -> Result<&str, Error> {
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || (dot && c == '.'));
+
+    if valid {
+        Ok(name)
+    } else {
+        Err(Error::Name(String::from(name)))
+    }
+}
+
+const HEAD_BODY: &str = r#"
+api="https://api.github.com/repos/$repo/releases"
+
+say() {
+"#;
+
+const DETECT_BODY: &str = r#"
+    exit 1
+}
+
+# Prints the <arch>-<os> pair for this machine, or fails.
+detect_platform() {
+    os=$(uname -s)
+    machine=$(uname -m)
+
+    case "$os" in
+"#;
+
+const TAIL: &str = r##"
+    esac
+
+    printf '%s\n' "$arch-$os"
+}
+
+# Reads a URL to stdout, or to the file given as the second argument.
+fetch() {
+    if command -v curl >/dev/null 2>&1; then
+        if [ $# -gt 1 ]; then
+            curl -fsSL -o "$2" "$1"
+        else
+            curl -fsSL "$1"
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        if [ $# -gt 1 ]; then
+            wget -q -O "$2" "$1"
+        else
+            wget -q -O - "$1"
+        fi
+    else
+        die "need curl or wget"
+    fi
+}
+
+# Picks the download URL ending in -<platform>.tar.gz from release JSON on stdin.
+pick_asset() {
+    grep -o '"browser_download_url": *"[^"]*"' |
+        sed 's/^[^:]*: *"//; s/"$//' |
+        grep -e "@ASSET@$1\\.tar\\.gz\$" |
+        head -n 1
+}
+
+# main
+command -v tar >/dev/null 2>&1 || die "need tar"
+
+platform=$(detect_platform)
+dir=${@ENV@_INSTALL_DIR:-$HOME/.local/bin}
+
+if [ -n "${@ENV@_VERSION:-}" ]; then
+    release_url="$api/tags/$@ENV@_VERSION"
+else
+    release_url="$api/latest"
+fi
+
+say "looking up release ${@ENV@_VERSION:-latest}"
+release=$(fetch "$release_url") || die "could not read $release_url"
+url=$(printf '%s\n' "$release" | pick_asset "$platform") || true
+[ -n "$url" ] || die "no prebuilt @BIN@ for $platform in release ${@ENV@_VERSION:-latest}"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+say "downloading $url"
+fetch "$url" "$tmp/@BIN@.tar.gz" || die "download failed"
+tar -xzf "$tmp/@BIN@.tar.gz" -C "$tmp" @BIN@ || die "archive has no @BIN@ binary"
+
+mkdir -p "$dir"
+mv "$tmp/@BIN@" "$dir/@BIN@"
+chmod +x "$dir/@BIN@"
+say "installed $dir/@BIN@"
+
+case ":$PATH:" in
+*":$dir:"*) ;;
+*) say "warning: $dir is not on your PATH; add it to your shell profile" ;;
+esac
+"##;

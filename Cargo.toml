@@ -1,0 +1,30 @@
+[package]
+name = "reinstallme"
+version = "0.1.0"
+authors = ["John-John Tedro <udoprog@tedro.se>"]
+edition = "2024"
+rust-version = "1.85"
+description = "Generate install.sh scripts for prebuilt releases and reinstall a binary in place."
+documentation = "https://docs.rs/reinstallme"
+readme = "README.md"
+repository = "https://github.com/udoprog/reinstallme"
+license = "MIT OR Apache-2.0"
+keywords = ["install", "release", "update"]
+categories = ["command-line-utilities", "development-tools"]
+
+[features]
+default = []
+reinstall = []
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+arithmetic_side_effects = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[dependencies]
