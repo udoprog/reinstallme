@@ -1,6 +1,6 @@
 [package]
 name = "reinstallme-trug"
-version = "0.1.1"
+version = "0.1.2"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 rust-version = "1.89"
@@ -28,7 +28,7 @@ todo = "deny"
 unimplemented = "deny"
 
 [dependencies]
-reinstallme = { version = "0.1.1", path = ".." }
+reinstallme = { version = "0.1.2", path = ".." }
 trug-module = "0.1.1"
 
 [package.metadata.trug.module]
