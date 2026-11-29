@@ -29,7 +29,7 @@ unimplemented = "deny"
 
 [dependencies]
 reinstallme = { version = "0.1.0", path = ".." }
-trug-module = { version = "0.1.0", path = "/home/me/repo/trug/crates/trug-module" }
+trug-module = "0.1.0"
 
 [package.metadata.trug.module]
 abi = "1.0"
