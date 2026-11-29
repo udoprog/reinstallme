@@ -8,6 +8,8 @@ fn parse(json: &str) -> Input {
 }
 
 fn assert_script(actual: &str, expected: &str) {
+    let expected = expected.replace("\r\n", "\n");
+
     for (n, (a, e)) in actual.lines().zip(expected.lines()).enumerate() {
         assert_eq!(a, e, "line {}", n + 1);
     }

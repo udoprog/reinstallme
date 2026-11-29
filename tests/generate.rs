@@ -7,6 +7,7 @@ const AARCH64_MACOS: Platform = Platform::new(Arch::Aarch64, Os::Macos);
 
 fn assert_script(script: Script, expected: &str) {
     let actual = script.render().unwrap();
+    let expected = expected.replace("\r\n", "\n");
 
     for (n, (a, e)) in actual.lines().zip(expected.lines()).enumerate() {
         assert_eq!(a, e, "line {}", n + 1);
