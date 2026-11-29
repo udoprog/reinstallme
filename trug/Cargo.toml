@@ -11,7 +11,7 @@ repository = "https://github.com/udoprog/reinstallme"
 license = "MIT OR Apache-2.0"
 keywords = ["install", "trug", "wasm"]
 categories = ["development-tools", "wasm"]
-include = ["src/**/*.rs", "module.wasm", "README.md", "Cargo.toml"]
+include = ["src/**/*.rs", "tests/**/*.rs", "tests/fixtures/*", "module.wasm", "README.md", "Cargo.toml"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
