@@ -13,7 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUSTDOCFLAGS: "-D warnings"
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
 
 jobs:
   msrv:
@@ -54,7 +55,7 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: clippy
-    - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+    - run: cargo clippy --workspace --all-targets --all-features
 
   rustfmt:
     runs-on: ubuntu-latest
