@@ -63,8 +63,8 @@ use trug_module::{Context, Input};
 /// The file the module writes.
 pub const OUTPUT: &str = "install.sh";
 
-/// The keys [`Config`] knows; musli skips unknown fields, so they are
-/// rejected by hand.
+/// The keys [`Config`] knows, checked by hand so that the error for an unknown
+/// key lists them.
 const KEYS: &[&str] = &[
     "name",
     "repo",
@@ -249,7 +249,7 @@ pub fn run(input: Input, ctx: &mut Context) -> Result<(), String> {
     Ok(())
 }
 
-trug_module::export!(run);
+trug_module::export!(run, abi = (1, 0));
 
 fn parse_platform(platform: &str) -> Result<Platform, String> {
     let parsed = platform
