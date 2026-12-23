@@ -13,6 +13,10 @@
 //! are not versions, like other crates' (`trug-module-0.1.1`), drafts and
 //! pre-releases are skipped.
 //!
+//! A download is compared to the SHA-256 digest GitHub has for the file, where
+//! it has one, before anything is replaced. An app with a saved GitHub token
+//! can give it to [`Update::token`] for a higher rate limit.
+//!
 //! Networking is blocking; async apps call it from
 //! `tokio::task::spawn_blocking` or similar.
 //!
@@ -67,7 +71,10 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use reqwest::StatusCode;
+use reqwest::blocking::{Client, Request, Response};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::fs::{Filesystem, Real};
 use crate::{Arch, Os, Platform};
@@ -222,6 +229,37 @@ pub struct Asset {
     pub name: String,
     /// Where to download it from.
     pub browser_download_url: String,
+    /// The digest of the file as `<algorithm>:<hex>`, like `sha256:9f86d0…`,
+    /// if GitHub recorded one.
+    #[serde(default)]
+    pub digest: Option<String>,
+}
+
+impl Asset {
+    /// The hex digits of the SHA-256 digest. `None` without a digest or for
+    /// another algorithm, an error if it is malformed.
+    fn sha256(&self) -> Result<Option<&str>, Error> {
+        let Some(digest) = &self.digest else {
+            return Ok(None);
+        };
+
+        let Some((algorithm, hex)) = digest.split_once(':') else {
+            return Ok(None);
+        };
+
+        if !algorithm.eq_ignore_ascii_case("sha256") {
+            return Ok(None);
+        }
+
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::MalformedDigest {
+                name: self.name.clone(),
+                digest: digest.clone(),
+            });
+        }
+
+        Ok(Some(hex))
+    }
 }
 
 /// An error raised while updating.
@@ -265,6 +303,22 @@ pub enum Error {
         /// The binary looked for.
         binary: String,
     },
+    /// The SHA-256 digest GitHub gives for a file is not one.
+    MalformedDigest {
+        /// The file name.
+        name: String,
+        /// The digest given.
+        digest: String,
+    },
+    /// The downloaded file is not the one GitHub has the digest of.
+    DigestMismatch {
+        /// The file name.
+        name: String,
+        /// The SHA-256 digest GitHub gives, in hex.
+        expected: String,
+        /// The SHA-256 digest of what was downloaded, in hex.
+        actual: String,
+    },
     /// Releases are not built for the platform this binary runs on.
     UnsupportedPlatform,
     /// The repository has no release whose tag is a version.
@@ -304,6 +358,17 @@ impl fmt::Display for Error {
             Error::MissingBinary { path, binary } => {
                 write!(f, "{}: no {binary} in the archive", path.display())
             }
+            Error::MalformedDigest { name, digest } => {
+                write!(f, "{name}: malformed digest {digest:?}")
+            }
+            Error::DigestMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{name}: the download has the SHA-256 digest {actual}, expected {expected}"
+            ),
             Error::UnsupportedPlatform => write!(f, "no prebuilt releases for this platform"),
             Error::NoRelease { repo } => write!(f, "{repo} has no versioned release"),
             Error::NoAsset { version, platform } => {
@@ -415,7 +480,8 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Copy the download of `name` `version` from `from` to `to`, reporting
 /// [`Event::Downloading`], throttled [`Event::DownloadProgress`] and
-/// [`Event::Downloaded`]. Returns the bytes copied.
+/// [`Event::Downloaded`]. Returns the SHA-256 digest of the bytes copied, in
+/// lowercase hex.
 fn download(
     reporter: &Reporter,
     name: &str,
@@ -423,7 +489,7 @@ fn download(
     total: Option<u64>,
     from: &mut impl Read,
     to: &mut impl Write,
-) -> io::Result<u64> {
+) -> io::Result<String> {
     reporter.emit(&Event::Downloading {
         name,
         version,
@@ -431,6 +497,7 @@ fn download(
     });
 
     let mut buf = [0u8; 64 * 1024];
+    let mut hasher = Sha256::new();
     let mut done = 0u64;
     let mut last = Instant::now();
 
@@ -446,6 +513,7 @@ fn download(
             .get(..n)
             .ok_or_else(|| io::Error::other("read more than the buffer holds"))?;
         to.write_all(chunk)?;
+        hasher.update(chunk);
         done = done.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
 
         if last.elapsed() >= PROGRESS_INTERVAL {
@@ -457,13 +525,27 @@ fn download(
     to.flush()?;
     reporter.emit(&Event::DownloadProgress { name, done, total });
     reporter.emit(&Event::Downloaded { name, version });
-    Ok(done)
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
     move |source| Error::Io {
         path: path.to_owned(),
         source,
+    }
+}
+
+/// A GitHub token, kept out of `Debug` output.
+#[derive(Clone)]
+struct Token(String);
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(..)")
     }
 }
 
@@ -477,6 +559,7 @@ pub struct Update {
     tag_prefix: Option<String>,
     force: bool,
     platform: Option<Platform>,
+    token: Option<Token>,
     reporter: Reporter,
 }
 
@@ -492,6 +575,7 @@ impl Update {
             tag_prefix: None,
             force: false,
             platform: None,
+            token: None,
             reporter: Reporter::default(),
         }
     }
@@ -520,6 +604,17 @@ impl Update {
     /// Install the archive of another platform than the current one.
     pub fn platform(mut self, platform: Platform) -> Self {
         self.platform = Some(platform);
+        self
+    }
+
+    /// A GitHub token to look up releases with, for the higher rate limit of
+    /// an account.
+    ///
+    /// It is only sent to the GitHub API, never with the download, so it does
+    /// not give access to the archives of a private repository. If GitHub
+    /// rejects it as expired or revoked, the lookup is repeated without it.
+    pub fn token(mut self, token: &str) -> Self {
+        self.token = Some(Token(token.to_owned()));
         self
     }
 
@@ -557,23 +652,14 @@ impl Update {
             .or_else(Platform::current)
             .ok_or(Error::UnsupportedPlatform)?;
 
-        let client = reqwest::blocking::Client::builder()
+        let client = Client::builder()
             .user_agent(format!("{}/{}", self.name, self.current))
             .connect_timeout(Duration::from_secs(30))
             .timeout(None)
             .build()
             .map_err(Error::Client)?;
 
-        let url = format!(
-            "https://api.github.com/repos/{}/releases?per_page=100",
-            self.repo
-        );
-        let body = get(&client, &url)?.bytes().map_err(|source| Error::Http {
-            url: url.clone(),
-            source,
-        })?;
-        let releases: Vec<Release> =
-            serde_json::from_slice(&body).map_err(|source| Error::Json { url, source })?;
+        let releases = self.releases(&client, |request| client.execute(request))?;
 
         let prefix = self.tag_prefix.as_deref().unwrap_or(&self.name);
         let release = latest(&releases, prefix).ok_or_else(|| Error::NoRelease {
@@ -620,6 +706,38 @@ impl Update {
             reporter: self.reporter.clone(),
         }))
     }
+
+    /// Ask the GitHub API for the releases, making requests with `send`.
+    fn releases(
+        &self,
+        client: &Client,
+        mut send: impl FnMut(Request) -> reqwest::Result<Response>,
+    ) -> Result<Vec<Release>, Error> {
+        let url = format!(
+            "https://api.github.com/repos/{}/releases?per_page=100",
+            self.repo
+        );
+        let http_error = |source| Error::Http {
+            url: url.clone(),
+            source,
+        };
+
+        let mut response = request(client, &url, self.token.as_ref())
+            .and_then(&mut send)
+            .map_err(http_error)?;
+
+        if self.token.is_some() && response.status() == StatusCode::UNAUTHORIZED {
+            response = request(client, &url, None)
+                .and_then(&mut send)
+                .map_err(http_error)?;
+        }
+
+        let body = response
+            .error_for_status()
+            .and_then(|r| r.bytes())
+            .map_err(http_error)?;
+        serde_json::from_slice(&body).map_err(|source| Error::Json { url, source })
+    }
 }
 
 /// What [`Update::check`] found.
@@ -639,7 +757,7 @@ pub enum Check {
 /// A release ready to be installed over the running executable.
 #[derive(Debug)]
 pub struct Pending {
-    client: reqwest::blocking::Client,
+    client: Client,
     name: String,
     binary: String,
     current: String,
@@ -673,6 +791,9 @@ impl Pending {
     /// Download the archive and replace the running executable with the
     /// binary in it, reporting each step to the [`Reporter`] given to
     /// [`Update::reporter`].
+    ///
+    /// If GitHub has a SHA-256 digest for the archive and the download does
+    /// not match it, the executable is left as it is.
     pub fn install(self) -> Result<(), Error> {
         self.install_with(&Real)
     }
@@ -684,10 +805,24 @@ impl Pending {
     where
         F: Filesystem,
     {
-        self.install_from(fs, || {
-            let response = get(&self.client, &self.asset.browser_download_url)?;
-            Ok((response.content_length(), response))
-        })
+        self.install_from(fs, || self.fetch(|request| self.client.execute(request)))
+    }
+
+    /// Request the archive with `send`. Returns its size, if known, and its
+    /// contents.
+    fn fetch(
+        &self,
+        send: impl FnOnce(Request) -> reqwest::Result<Response>,
+    ) -> Result<(Option<u64>, Response), Error> {
+        let url = &self.asset.browser_download_url;
+        let response = request(&self.client, url, None)
+            .and_then(send)
+            .and_then(|r| r.error_for_status())
+            .map_err(|source| Error::Http {
+                url: url.clone(),
+                source,
+            })?;
+        Ok((response.content_length(), response))
     }
 
     /// Install the archive which `open` returns the size, if known, and the
@@ -727,6 +862,8 @@ impl Pending {
         F: Filesystem,
         R: Read,
     {
+        let expected = self.asset.sha256()?;
+
         let ext = if self.asset.name.ends_with(".zip") {
             "zip"
         } else {
@@ -736,7 +873,7 @@ impl Pending {
         let archive = work.join(format!("archive.{ext}"));
         let (total, mut contents) = open()?;
         let mut file = fs.create(&archive).map_err(io_error(&archive))?;
-        download(
+        let actual = download(
             &self.reporter,
             &self.name,
             &self.latest,
@@ -747,6 +884,16 @@ impl Pending {
         .map_err(io_error(&archive))?;
         drop(file);
 
+        if let Some(expected) = expected
+            && !actual.eq_ignore_ascii_case(expected)
+        {
+            return Err(Error::DigestMismatch {
+                name: self.asset.name.clone(),
+                expected: expected.to_ascii_lowercase(),
+                actual,
+            });
+        }
+
         let new = work.join(&self.binary);
         self.reporter.emit(&Event::Extracting { name: &self.name });
         extract_with(fs, &archive, &self.binary, &new)?;
@@ -755,19 +902,16 @@ impl Pending {
     }
 }
 
-fn get(
-    client: &reqwest::blocking::Client,
-    url: &str,
-) -> Result<reqwest::blocking::Response, Error> {
-    client
+fn request(client: &Client, url: &str, token: Option<&Token>) -> reqwest::Result<Request> {
+    let mut request = client
         .get(url)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|source| Error::Http {
-            url: url.to_owned(),
-            source,
-        })
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+
+    if let Some(Token(token)) = token {
+        request = request.bearer_auth(token);
+    }
+
+    request.build()
 }
 
 fn is_managed(exe: &Path) -> bool {
@@ -933,7 +1077,7 @@ mod tests {
 
     fn pending() -> Pending {
         Pending {
-            client: reqwest::blocking::Client::new(),
+            client: Client::new(),
             name: "trug".into(),
             binary: "trug".into(),
             current: "0.1.0".into(),
@@ -941,6 +1085,7 @@ mod tests {
             asset: Asset {
                 name: "trug-0.2.0-x86_64-linux.tar.gz".into(),
                 browser_download_url: "https://example.com/trug.tar.gz".into(),
+                digest: None,
             },
             exe: "/bin/trug".into(),
             reporter: Reporter::default(),
@@ -957,6 +1102,7 @@ mod tests {
                 .map(|n| Asset {
                     name: (*n).into(),
                     browser_download_url: format!("https://example.com/{n}"),
+                    digest: None,
                 })
                 .collect(),
         }
@@ -1117,6 +1263,201 @@ mod tests {
     }
 
     #[test]
+    fn parses_asset_digests() {
+        let digest = |field: &str| {
+            let json =
+                format!(r#"{{"name":"a","browser_download_url":"https://example.com/a"{field}}}"#);
+            serde_json::from_str::<Asset>(&json).unwrap().digest
+        };
+
+        assert_eq!(
+            digest(r#","digest":"sha256:abc""#).as_deref(),
+            Some("sha256:abc")
+        );
+        assert_eq!(digest(r#","digest":null"#), None);
+        assert_eq!(digest(""), None);
+    }
+
+    fn sha256(data: &[u8]) -> String {
+        Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn respond(status: u16, body: impl Into<Vec<u8>>) -> reqwest::Result<Response> {
+        let response = http::Response::builder()
+            .status(status)
+            .body(body.into())
+            .unwrap();
+        Ok(response.into())
+    }
+
+    fn authorization(request: &Request) -> Option<String> {
+        let value = request.headers().get(reqwest::header::AUTHORIZATION)?;
+        Some(value.to_str().unwrap().to_owned())
+    }
+
+    /// Look up releases, answering with each of `statuses` in turn. Returns
+    /// the result and the `Authorization` of each request.
+    fn look_up(
+        update: &Update,
+        statuses: &[u16],
+    ) -> (Result<Vec<Release>, Error>, Vec<Option<String>>) {
+        let mut seen = Vec::new();
+
+        let result = update.releases(&Client::new(), |request| {
+            assert_eq!(request.url().host_str(), Some("api.github.com"));
+            let status = statuses[seen.len()];
+            seen.push(authorization(&request));
+            respond(status, r#"[{"tag_name":"v0.2.0"}]"#)
+        });
+
+        (result, seen)
+    }
+
+    #[test]
+    fn sends_the_token_to_the_api() {
+        let update = Update::new("trug", "udoprog/trug", "0.1.0");
+        let (result, seen) = look_up(&update, &[200]);
+        assert_eq!(result.unwrap().len(), 1);
+        assert_eq!(seen, [None]);
+
+        let (result, seen) = look_up(&update.token("s3cret"), &[200]);
+        assert_eq!(result.unwrap().len(), 1);
+        assert_eq!(seen, [Some("Bearer s3cret".to_owned())]);
+    }
+
+    #[test]
+    fn retries_without_a_rejected_token() {
+        let update = Update::new("trug", "udoprog/trug", "0.1.0");
+        let (result, seen) = look_up(&update, &[401]);
+        assert!(matches!(result, Err(Error::Http { .. })));
+        assert_eq!(seen, [None]);
+
+        let update = update.token("s3cret");
+        let bearer = Some("Bearer s3cret".to_owned());
+
+        let (result, seen) = look_up(&update, &[401, 200]);
+        assert_eq!(result.unwrap().len(), 1);
+        assert_eq!(seen, [bearer.clone(), None]);
+
+        let (result, seen) = look_up(&update, &[401, 401]);
+        assert!(matches!(result, Err(Error::Http { .. })));
+        assert_eq!(seen, [bearer.clone(), None]);
+
+        let (result, seen) = look_up(&update, &[403]);
+        assert!(matches!(result, Err(Error::Http { .. })));
+        assert_eq!(seen, [bearer]);
+    }
+
+    #[test]
+    fn hides_the_token() {
+        let update = Update::new("trug", "udoprog/trug", "0.1.0").token("s3cret");
+        let debug = format!("{update:?}");
+        assert!(debug.contains("Token(..)"), "{debug}");
+        assert!(!debug.contains("s3cret"), "{debug}");
+
+        // One a header cannot hold, so the request cannot be built.
+        let invalid = update.clone().token("s3cret\n");
+
+        for (update, statuses) in [(&update, &[403][..]), (&invalid, &[][..])] {
+            let error = look_up(update, statuses).0.unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(!shown.contains("s3cret"), "{shown}");
+        }
+    }
+
+    /// Install `archive` with the given digest over an executable containing
+    /// `old`. Returns the result, what the executable then contains and
+    /// whether the archive was requested.
+    fn install(archive: &[u8], digest: Option<&str>) -> (Result<(), Error>, Vec<u8>, bool) {
+        let (_, fs) = memory(&[("/bin/trug", b"old")]);
+        let mut pending = pending();
+        pending.asset.digest = digest.map(ToOwned::to_owned);
+
+        let mut requested = false;
+        let result = pending.install_from(&fs, || {
+            pending.fetch(|request| {
+                requested = true;
+                assert_eq!(request.url().as_str(), "https://example.com/trug.tar.gz");
+                assert_eq!(authorization(&request), None);
+                respond(200, archive)
+            })
+        });
+
+        let files = if cfg!(windows) && result.is_ok() {
+            2
+        } else {
+            1
+        };
+        assert_eq!(count(&fs, "/bin"), files, "leftover files");
+        (result, fs.read("/bin/trug").unwrap(), requested)
+    }
+
+    #[test]
+    fn installs_unless_the_digest_differs() {
+        let archive = tar_gz(&[("trug", b"new")]);
+        let hex = sha256(&archive);
+
+        for digest in [
+            Some(format!("sha256:{hex}")),
+            Some(format!("sha256:{}", hex.to_uppercase())),
+            None,
+            Some("sha512:abc".to_owned()),
+            Some("unknown".to_owned()),
+        ] {
+            let (result, installed, _) = install(&archive, digest.as_deref());
+            result.unwrap();
+            assert_eq!(installed, b"new", "{digest:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_download_with_another_digest() {
+        let archive = tar_gz(&[("trug", b"new")]);
+        let other = sha256(b"other");
+        let digest = format!("sha256:{other}");
+        let (result, installed, _) = install(&archive, Some(&digest));
+
+        match result.unwrap_err() {
+            Error::DigestMismatch {
+                name,
+                expected,
+                actual,
+            } => {
+                assert_eq!(name, "trug-0.2.0-x86_64-linux.tar.gz");
+                assert_eq!(expected, other);
+                assert_eq!(actual, sha256(&archive));
+            }
+            error => panic!("{error}"),
+        }
+
+        assert_eq!(installed, b"old");
+    }
+
+    #[test]
+    fn refuses_a_malformed_digest() {
+        let archive = tar_gz(&[("trug", b"new")]);
+        let hex = sha256(&archive);
+        let short = hex.get(1..).unwrap();
+
+        for digest in [
+            "sha256:".to_owned(),
+            format!("sha256:{short}"),
+            format!("sha256:{hex}0"),
+            format!("sha256: {short}"),
+            format!("sha256:{}", "g".repeat(64)),
+        ] {
+            let (result, installed, requested) = install(&archive, Some(&digest));
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::MalformedDigest { .. }), "{error}");
+            assert_eq!(installed, b"old");
+            assert!(!requested);
+        }
+    }
+
+    #[test]
     fn detects_managed_installs() {
         if cfg!(windows) {
             return;
@@ -1202,7 +1543,7 @@ mod tests {
 
         let data = alloc::vec![7u8; 200 * 1024];
         let mut out = Vec::new();
-        let n = download(
+        let digest = download(
             &reporter,
             "trug",
             "0.2.0",
@@ -1212,7 +1553,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(n, 200 * 1024);
+        assert_eq!(digest, sha256(&data));
         assert_eq!(out, data);
 
         let seen = seen.lock().unwrap();

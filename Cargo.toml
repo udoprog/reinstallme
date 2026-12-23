@@ -17,7 +17,7 @@ members = ["trug"]
 
 [features]
 default = []
-reinstall = ["dep:flate2", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tar", "dep:zip"]
+reinstall = ["dep:flate2", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha2", "dep:tar", "dep:zip"]
 terrarium09 = ["reinstall", "dep:terrarium09"]
 
 [lints.clippy]
@@ -36,11 +36,13 @@ flate2 = { version = "1.1.11", optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"], optional = true }
 serde = { version = "1.0.230", features = ["derive"], optional = true }
 serde_json = { version = "1.0.157", optional = true }
+sha2 = { version = "0.11.3", optional = true }
 tar = { version = "0.4.47", default-features = false, optional = true }
 terrarium09 = { version = "0.9", package = "terrarium", default-features = false, features = ["std", "alloc"], optional = true }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"], optional = true }
 
 [dev-dependencies]
+http = "1.6.0"
 terrarium09 = { version = "0.9", package = "terrarium", default-features = false, features = ["std", "alloc", "memory"] }
 
 [package.metadata.docs.rs]
