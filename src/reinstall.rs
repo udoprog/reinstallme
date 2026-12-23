@@ -16,6 +16,11 @@
 //! Networking is blocking; async apps call it from
 //! `tokio::task::spawn_blocking` or similar.
 //!
+//! Files are accessed through a [`Filesystem`]. [`Update::check`],
+//! [`Pending::install`], [`extract`] and [`replace`] use the real one, and
+//! each has a variant ending in `_with` which is given another, such as one in
+//! memory in a test.
+//!
 //! # Examples
 //!
 //! Progress is reported through a [`Reporter`], silent by default, so an app
@@ -58,13 +63,13 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use std::env::consts::EXE_SUFFIX;
-use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::fs::{Filesystem, Real};
 use crate::{Arch, Os, Platform};
 
 impl Platform {
@@ -530,8 +535,17 @@ impl Update {
     /// under `/usr` (but not `/usr/local`) on Unix, under `Program Files` on
     /// Windows.
     pub fn check(&self) -> Result<Check, Error> {
+        self.check_with(&Real)
+    }
+
+    /// Like [`Update::check`], but look up the running executable in `fs`,
+    /// which must have something at the path of [`std::env::current_exe`].
+    pub fn check_with<F>(&self, fs: &F) -> Result<Check, Error>
+    where
+        F: Filesystem,
+    {
         let exe = std::env::current_exe()
-            .and_then(fs::canonicalize)
+            .and_then(|exe| fs.canonicalize(&exe))
             .map_err(io_error(Path::new("current executable")))?;
 
         if is_managed(&exe) {
@@ -660,6 +674,33 @@ impl Pending {
     /// binary in it, reporting each step to the [`Reporter`] given to
     /// [`Update::reporter`].
     pub fn install(self) -> Result<(), Error> {
+        self.install_with(&Real)
+    }
+
+    /// Like [`Pending::install`], but download to and replace the executable
+    /// in `fs`, which should be the filesystem given to
+    /// [`Update::check_with`].
+    pub fn install_with<F>(self, fs: &F) -> Result<(), Error>
+    where
+        F: Filesystem,
+    {
+        self.install_from(fs, || {
+            let response = get(&self.client, &self.asset.browser_download_url)?;
+            Ok((response.content_length(), response))
+        })
+    }
+
+    /// Install the archive which `open` returns the size, if known, and the
+    /// contents of.
+    fn install_from<F, R>(
+        &self,
+        fs: &F,
+        open: impl FnOnce() -> Result<(Option<u64>, R), Error>,
+    ) -> Result<(), Error>
+    where
+        F: Filesystem,
+        R: Read,
+    {
         let dir = self.exe.parent().ok_or_else(|| Error::Io {
             path: self.exe.clone(),
             source: io::Error::other("the executable has no directory"),
@@ -668,15 +709,24 @@ impl Pending {
         // Next to the executable, so the new binary is renamed into place on
         // the same filesystem.
         let work = dir.join(format!(".{}-update{}", self.name, std::process::id()));
-        _ = fs::remove_dir_all(&work);
-        fs::create_dir_all(&work).map_err(io_error(&work))?;
+        _ = fs.remove_dir_all(&work);
+        fs.create_dir_all(&work).map_err(io_error(&work))?;
 
-        let result = self.install_in(&work);
-        _ = fs::remove_dir_all(&work);
+        let result = self.install_in(fs, &work, open);
+        _ = fs.remove_dir_all(&work);
         result
     }
 
-    fn install_in(&self, work: &Path) -> Result<(), Error> {
+    fn install_in<F, R>(
+        &self,
+        fs: &F,
+        work: &Path,
+        open: impl FnOnce() -> Result<(Option<u64>, R), Error>,
+    ) -> Result<(), Error>
+    where
+        F: Filesystem,
+        R: Read,
+    {
         let ext = if self.asset.name.ends_with(".zip") {
             "zip"
         } else {
@@ -684,16 +734,14 @@ impl Pending {
         };
 
         let archive = work.join(format!("archive.{ext}"));
-        let url = &self.asset.browser_download_url;
-        let mut response = get(&self.client, url)?;
-        let total = response.content_length();
-        let mut file = File::create(&archive).map_err(io_error(&archive))?;
+        let (total, mut contents) = open()?;
+        let mut file = fs.create(&archive).map_err(io_error(&archive))?;
         download(
             &self.reporter,
             &self.name,
             &self.latest,
             total,
-            &mut response,
+            &mut contents,
             &mut file,
         )
         .map_err(io_error(&archive))?;
@@ -701,9 +749,9 @@ impl Pending {
 
         let new = work.join(&self.binary);
         self.reporter.emit(&Event::Extracting { name: &self.name });
-        extract(&archive, &self.binary, &new)?;
+        extract_with(fs, &archive, &self.binary, &new)?;
         self.reporter.emit(&Event::Replacing { exe: &self.exe });
-        replace(&new, &self.exe)
+        replace_with(fs, &new, &self.exe)
     }
 }
 
@@ -737,7 +785,15 @@ fn is_managed(exe: &Path) -> bool {
 ///
 /// The archive is a zip if its name ends in `.zip`, else a gzipped tarball.
 pub fn extract(archive: &Path, binary: &str, to: &Path) -> Result<(), Error> {
-    let file = File::open(archive).map_err(io_error(archive))?;
+    extract_with(&Real, archive, binary, to)
+}
+
+/// Like [`extract`], but in `fs`.
+pub fn extract_with<F>(fs: &F, archive: &Path, binary: &str, to: &Path) -> Result<(), Error>
+where
+    F: Filesystem,
+{
+    let file = fs.open(archive).map_err(io_error(archive))?;
     let missing = || Error::MissingBinary {
         path: archive.to_owned(),
         binary: binary.to_owned(),
@@ -757,9 +813,7 @@ pub fn extract(archive: &Path, binary: &str, to: &Path) -> Result<(), Error> {
             Err(error) => return Err(zip_error(error)),
         };
 
-        let mut out = File::create(to).map_err(io_error(to))?;
-        io::copy(&mut entry, &mut out).map_err(io_error(to))?;
-        return Ok(());
+        return write(fs, &mut entry, to);
     }
 
     let gz = flate2::read::GzDecoder::new(io::BufReader::new(file));
@@ -784,13 +838,20 @@ pub fn extract(archive: &Path, binary: &str, to: &Path) -> Result<(), Error> {
         );
 
         if is_binary {
-            let mut out = File::create(to).map_err(io_error(to))?;
-            io::copy(&mut entry, &mut out).map_err(io_error(to))?;
-            return Ok(());
+            return write(fs, &mut entry, to);
         }
     }
 
     Err(missing())
+}
+
+fn write<F>(fs: &F, from: &mut impl Read, to: &Path) -> Result<(), Error>
+where
+    F: Filesystem,
+{
+    let mut out = fs.create(to).map_err(io_error(to))?;
+    io::copy(from, &mut out).map_err(io_error(to))?;
+    out.flush().map_err(io_error(to))
 }
 
 /// Rename `new` over the executable `exe`, making it executable on Unix.
@@ -798,39 +859,92 @@ pub fn extract(archive: &Path, binary: &str, to: &Path) -> Result<(), Error> {
 /// On Windows, where a running executable cannot be replaced, `exe` is first
 /// moved aside to `<name>.old.exe`, and restored if the rename fails.
 pub fn replace(new: &Path, exe: &Path) -> Result<(), Error> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(new, fs::Permissions::from_mode(0o755)).map_err(io_error(new))?;
-    }
+    replace_with(&Real, new, exe)
+}
+
+/// Like [`replace`], but in `fs`.
+pub fn replace_with<F>(fs: &F, new: &Path, exe: &Path) -> Result<(), Error>
+where
+    F: Filesystem,
+{
+    fs.set_executable(new).map_err(io_error(new))?;
 
     if cfg!(windows) {
-        let old = exe.with_extension("old.exe");
-        _ = fs::remove_file(&old);
-        fs::rename(exe, &old).map_err(io_error(exe))?;
-
-        if let Err(error) = fs::rename(new, exe) {
-            _ = fs::rename(&old, exe);
-            return Err(io_error(exe)(error));
-        }
-
-        return Ok(());
+        return replace_running(fs, new, exe);
     }
 
-    fs::rename(new, exe).map_err(io_error(exe))
+    fs.rename(new, exe).map_err(io_error(exe))
+}
+
+/// Replace `exe` by first moving it aside, restoring it on failure.
+fn replace_running<F>(fs: &F, new: &Path, exe: &Path) -> Result<(), Error>
+where
+    F: Filesystem,
+{
+    let old = exe.with_extension("old.exe");
+    _ = fs.remove_file(&old);
+    fs.rename(exe, &old).map_err(io_error(exe))?;
+
+    if let Err(error) = fs.rename(new, exe) {
+        _ = fs.rename(&old, exe);
+        return Err(io_error(exe)(error));
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::Write;
 
+    use terrarium09::Memory;
+
     use super::*;
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("reinstallme-{name}-{}", std::process::id()));
-        _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn memory(files: &[(&str, &[u8])]) -> (Memory, terrarium09::Filesystem) {
+        let memory = Memory::new();
+
+        for (path, data) in files {
+            memory.put(path, data).unwrap();
+        }
+
+        let fs = memory.clone().into();
+        (memory, fs)
+    }
+
+    fn count(fs: &terrarium09::Filesystem, dir: &str) -> usize {
+        fs.read_dir(dir).unwrap().count()
+    }
+
+    fn tar_gz(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(gz);
+
+        for (name, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, name, *data).unwrap();
+        }
+
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn pending() -> Pending {
+        Pending {
+            client: reqwest::blocking::Client::new(),
+            name: "trug".into(),
+            binary: "trug".into(),
+            current: "0.1.0".into(),
+            latest: "0.2.0".into(),
+            asset: Asset {
+                name: "trug-0.2.0-x86_64-linux.tar.gz".into(),
+                browser_download_url: "https://example.com/trug.tar.gz".into(),
+            },
+            exe: "/bin/trug".into(),
+            reporter: Reporter::default(),
+        }
     }
 
     fn release(names: &[&str]) -> Release {
@@ -1017,62 +1131,42 @@ mod tests {
 
     #[test]
     fn extracts_from_tar_gz() {
-        let dir = temp("tar");
-        let archive = dir.join("archive.tar.gz");
-        let gz = flate2::write::GzEncoder::new(
-            File::create(&archive).unwrap(),
-            flate2::Compression::fast(),
-        );
-        let mut builder = tar::Builder::new(gz);
-
-        for (name, data) in [
-            ("README.md", &b"readme"[..]),
+        let data = tar_gz(&[
+            ("README.md", b"readme"),
             ("sub/trug", b"nested"),
             ("./trug", b"binary"),
-        ] {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(data.len() as u64);
-            header.set_mode(0o755);
-            header.set_cksum();
-            builder.append_data(&mut header, name, data).unwrap();
-        }
+        ]);
+        let (_, fs) = memory(&[("/archive.tar.gz", &data)]);
+        let archive = Path::new("/archive.tar.gz");
 
-        builder.into_inner().unwrap().finish().unwrap();
+        extract_with(&fs, archive, "trug", Path::new("/out")).unwrap();
+        assert_eq!(fs.read("/out").unwrap(), b"binary");
 
-        let out = dir.join("out");
-        extract(&archive, "trug", &out).unwrap();
-        assert_eq!(fs::read(&out).unwrap(), b"binary");
-
-        let error = extract(&archive, "trug.exe", &dir.join("missing")).unwrap_err();
+        let error = extract_with(&fs, archive, "trug.exe", Path::new("/missing")).unwrap_err();
         assert!(matches!(error, Error::MissingBinary { .. }), "{error}");
-
-        fs::remove_dir_all(&dir).unwrap();
+        assert!(!fs.exists("/missing"));
     }
 
     #[test]
     fn extracts_from_zip() {
-        let dir = temp("zip");
-        let archive = dir.join("archive.zip");
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("README.md", options).unwrap();
+        zip.write_all(b"readme").unwrap();
+        zip.start_file("trug.exe", options).unwrap();
+        zip.write_all(b"exe").unwrap();
+        let data = zip.finish().unwrap().into_inner();
 
-        {
-            let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            zip.start_file("README.md", options).unwrap();
-            zip.write_all(b"readme").unwrap();
-            zip.start_file("trug.exe", options).unwrap();
-            zip.write_all(b"exe").unwrap();
-            zip.finish().unwrap();
-        }
+        let (_, fs) = memory(&[("/archive.zip", &data)]);
+        let archive = Path::new("/archive.zip");
 
-        let out = dir.join("out");
-        extract(&archive, "trug.exe", &out).unwrap();
-        assert_eq!(fs::read(&out).unwrap(), b"exe");
+        extract_with(&fs, archive, "trug.exe", Path::new("/out")).unwrap();
+        assert_eq!(fs.read("/out").unwrap(), b"exe");
 
-        let error = extract(&archive, "trug", &dir.join("missing")).unwrap_err();
+        let error = extract_with(&fs, archive, "trug", Path::new("/missing")).unwrap_err();
         assert!(matches!(error, Error::MissingBinary { .. }), "{error}");
-
-        fs::remove_dir_all(&dir).unwrap();
+        assert!(!fs.exists("/missing"));
     }
 
     #[test]
@@ -1153,23 +1247,106 @@ mod tests {
 
     #[test]
     fn replaces_the_executable() {
-        let dir = temp("replace");
-        let exe = dir.join(format!("trug{EXE_SUFFIX}"));
-        let new = dir.join("new");
-        fs::write(&exe, b"old").unwrap();
-        fs::write(&new, b"new").unwrap();
+        let (_, fs) = memory(&[("/bin/trug", b"old"), ("/bin/new", b"new")]);
 
-        replace(&new, &exe).unwrap();
-        assert_eq!(fs::read(&exe).unwrap(), b"new");
-        assert!(!new.exists());
+        replace_with(&fs, Path::new("/bin/new"), Path::new("/bin/trug")).unwrap();
+        assert_eq!(fs.read("/bin/trug").unwrap(), b"new");
+        assert!(!fs.exists("/bin/new"));
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&exe).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o755);
+            use terrarium09::unix::MetadataExt;
+            assert_eq!(fs.metadata("/bin/trug").unwrap().mode() & 0o777, 0o755);
+        }
+    }
+
+    #[test]
+    fn moves_a_running_executable_aside() {
+        let (_, fs) = memory(&[
+            ("/bin/trug.exe", b"old"),
+            ("/bin/trug.old.exe", b"older"),
+            ("/bin/new", b"new"),
+        ]);
+
+        replace_running(&fs, Path::new("/bin/new"), Path::new("/bin/trug.exe")).unwrap();
+        assert_eq!(fs.read("/bin/trug.exe").unwrap(), b"new");
+        assert_eq!(fs.read("/bin/trug.old.exe").unwrap(), b"old");
+        assert!(!fs.exists("/bin/new"));
+    }
+
+    #[test]
+    fn restores_a_running_executable() {
+        let (_, fs) = memory(&[("/bin/trug.exe", b"old")]);
+
+        let error =
+            replace_running(&fs, Path::new("/bin/new"), Path::new("/bin/trug.exe")).unwrap_err();
+        assert!(matches!(error, Error::Io { .. }), "{error}");
+        assert_eq!(fs.read("/bin/trug.exe").unwrap(), b"old");
+        assert!(!fs.exists("/bin/trug.old.exe"));
+    }
+
+    #[test]
+    fn installs_an_archive() {
+        let (_, fs) = memory(&[("/bin/trug", b"old")]);
+        let data = tar_gz(&[("trug", b"new")]);
+
+        pending()
+            .install_from(&fs, || Ok((None, &data[..])))
+            .unwrap();
+        assert_eq!(fs.read("/bin/trug").unwrap(), b"new");
+        assert_eq!(
+            count(&fs, "/bin"),
+            if cfg!(windows) { 2 } else { 1 },
+            "leftover files"
+        );
+    }
+
+    #[test]
+    fn failed_installs_keep_the_executable() {
+        let good = tar_gz(&[("trug", b"new")]);
+        let other = tar_gz(&[("other", b"new")]);
+
+        // The archive has no such binary, is damaged, or cannot be downloaded.
+        for data in [Some(&other[..]), Some(&good[..good.len() / 2]), None] {
+            let (_, fs) = memory(&[("/bin/trug", b"old")]);
+
+            let result = pending().install_from(&fs, || {
+                let data = data.ok_or(Error::UnsupportedPlatform)?;
+                Ok((None, data))
+            });
+
+            assert!(result.is_err());
+            assert_eq!(fs.read("/bin/trug").unwrap(), b"old");
+            assert_eq!(count(&fs, "/bin"), 1, "leftover files");
+        }
+    }
+
+    #[test]
+    fn filesystem_errors_keep_the_executable() {
+        let data = tar_gz(&[("trug", b"new")]);
+        let mut failures = 0;
+
+        // Fail each operation in turn until an install gets by without one.
+        for after in 0..1000 {
+            let (memory, fs) = memory(&[("/bin/trug", b"old")]);
+            assert!(!memory.fail(after, 1));
+            let result = pending().install_from(&fs, || Ok((None, &data[..])));
+            let failed = memory.fail(0, 0);
+
+            let expected: &[u8] = if result.is_ok() { b"new" } else { b"old" };
+            assert_eq!(fs.read("/bin/trug").unwrap(), expected, "after {after}");
+
+            if !failed {
+                assert!(result.is_ok());
+                assert!(failures > 0);
+                return;
+            }
+
+            if result.is_err() {
+                failures += 1;
+            }
         }
 
-        fs::remove_dir_all(&dir).unwrap();
+        panic!("every install failed");
     }
 }

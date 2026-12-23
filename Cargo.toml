@@ -18,6 +18,7 @@ members = ["trug"]
 [features]
 default = []
 reinstall = ["dep:flate2", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tar", "dep:zip"]
+terrarium09 = ["reinstall", "dep:terrarium09"]
 
 [lints.clippy]
 unwrap_used = "deny"
@@ -36,7 +37,11 @@ reqwest = { version = "0.13.5", default-features = false, features = ["blocking"
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
 tar = { version = "0.4.46", default-features = false, optional = true }
+terrarium09 = { version = "0.9", package = "terrarium", default-features = false, features = ["std", "alloc"], optional = true }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"], optional = true }
+
+[dev-dependencies]
+terrarium09 = { version = "0.9", package = "terrarium", default-features = false, features = ["std", "alloc", "memory"] }
 
 [package.metadata.docs.rs]
 all-features = true

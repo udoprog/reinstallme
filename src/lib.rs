@@ -101,7 +101,12 @@
 //! releases, downloads the archive for the running platform and replaces the
 //! running binary with it.
 //!
+//! It works in the real filesystem, or in any other which implements
+//! [`Filesystem`](crate::fs::Filesystem). The `terrarium09` feature implements
+//! it for [terrarium] `0.9`, to test an update in memory, and needs Rust 1.95.
+//!
 //! [reinstallme-trug]: https://docs.rs/reinstallme-trug
+//! [terrarium]: https://docs.rs/terrarium/0.9
 //! [trug]: https://crates.io/crates/trug
 
 #![no_std]
@@ -111,6 +116,8 @@ extern crate alloc;
 #[cfg(feature = "reinstall")]
 extern crate std;
 
+#[cfg(feature = "reinstall")]
+pub mod fs;
 #[cfg(feature = "reinstall")]
 pub mod reinstall;
 
