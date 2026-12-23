@@ -282,7 +282,9 @@ impl Script {
     /// Describe the project `name`, released from the GitHub repository
     /// `repo` (`owner/name`).
     ///
-    /// The script is served from `https://<owner>.github.io/<name>/install.sh`.
+    /// The script's header gives its address as
+    /// `https://<owner>.github.io/<repository>/install.sh`, the repository's
+    /// GitHub Pages site.
     pub fn new(name: impl Into<String>, repo: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -342,13 +344,15 @@ impl Script {
     }
 
     /// Recognise `os` even though no release is built for it, so its users
-    /// get the "no prebuilt" error for their architecture.
+    /// get the "no prebuilt" error for their architecture. Linux is always
+    /// recognised, and Windows is up to [`Script::windows`].
     pub fn detect(mut self, os: Os) -> Self {
         self.detect.push(os);
         self
     }
 
-    /// The format of release tags.
+    /// The format of release tags, which picks the example in the script's
+    /// header. The script finds tags of either format whatever this is.
     pub fn version(mut self, version: Version) -> Self {
         self.version = version;
         self

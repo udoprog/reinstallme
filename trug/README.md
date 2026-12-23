@@ -29,6 +29,8 @@ module's `dir` in `dist`.
 * `repo`: the GitHub repository, `owner/name`. Defaults to the one in the
   app's `package.repository` when that is a GitHub URL.
 * `version`: the release tag format, `semver` (default), `dated` or `any`.
+  It picks the example in the script's header; tags of either format are
+  always found.
 * `windows`: `zip` (default) tells Windows users to download the zip from
   the releases, `none` leaves Windows out, and a table
   `{ note = [...], hint = "..." }` gives the header lines and the error
