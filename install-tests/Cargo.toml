@@ -1,0 +1,17 @@
+[package]
+name = "reinstallme-install-tests"
+authors = ["John-John Tedro <udoprog@tedro.se>"]
+edition = "2024"
+rust-version = "1.89"
+description = "Runs the install.sh scripts reinstallme renders."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+name = "stand-in"
+path = "src/main.rs"
+
+[dev-dependencies]
+flate2 = "1.1.11"
+reinstallme = { path = ".." }
+tar = { version = "0.4.47", default-features = false }

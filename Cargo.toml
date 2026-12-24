@@ -13,7 +13,7 @@ keywords = ["install", "release", "update"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace]
-members = ["trug"]
+members = ["install-tests", "trug"]
 
 [features]
 default = []
