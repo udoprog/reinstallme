@@ -5,7 +5,8 @@
 //! running version, downloads the archive for this platform
 //! (`<name>-<version>-<arch>-<os>.tar.gz`, `.zip` on Windows, binary at the
 //! root) and renames the new binary over the running one. On Windows the
-//! running executable is first moved aside to `<name>.old.exe`.
+//! running executable is first moved aside to `<name>.old.exe`. Other binaries
+//! in the archive are replaced too when named with [`Update::binaries`].
 //!
 //! Tags may be semantic versions (`1.2.3`, `v1.2.3`) or dated (`2026-05-04`,
 //! `2026-05-04-1`), see [`is_newer`], optionally prefixed with the app's name
@@ -60,6 +61,7 @@
 //! ```
 
 use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -363,6 +365,15 @@ pub enum Error {
         /// The executable.
         exe: PathBuf,
     },
+    /// Some of the binaries were replaced before one could not be. The running
+    /// executable, which is replaced last, is still the old one, so the update
+    /// can be run again.
+    PartlyReplaced {
+        /// The binaries which were replaced.
+        replaced: Vec<PathBuf>,
+        /// Why the next one was not.
+        source: Box<Error>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -403,6 +414,19 @@ impl fmt::Display for Error {
                 "{} is managed by a package manager or installer; update it through that instead",
                 exe.display()
             ),
+            Error::PartlyReplaced { replaced, .. } => {
+                write!(f, "not all binaries were replaced, only ")?;
+
+                for (n, path) in replaced.iter().enumerate() {
+                    if n > 0 {
+                        write!(f, ", ")?;
+                    }
+
+                    write!(f, "{}", path.display())?;
+                }
+
+                Ok(())
+            }
         }
     }
 }
@@ -414,6 +438,7 @@ impl std::error::Error for Error {
             Error::Json { source, .. } => Some(source),
             Error::Io { source, .. } => Some(source),
             Error::Zip { source, .. } => Some(source),
+            Error::PartlyReplaced { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -450,12 +475,13 @@ pub enum Event<'a> {
         /// The version downloaded.
         version: &'a str,
     },
-    /// The binary is being extracted from the archive.
+    /// The binaries are being extracted from the archive.
     Extracting {
         /// The app's name.
         name: &'a str,
     },
-    /// The new binary is being renamed over the executable `exe`.
+    /// The new binary is being renamed over the executable `exe`. Sent for each
+    /// binary replaced, see [`Update::binaries`].
     Replacing {
         /// The executable being replaced.
         exe: &'a Path,
@@ -573,10 +599,14 @@ impl fmt::Debug for Token {
 }
 
 /// How to update an app from its GitHub releases.
+///
+/// An app whose `install.sh` installs several binaries, see
+/// [`Script::binaries`](crate::Script::binaries), gives the same ones to
+/// [`Update::binaries`].
 #[derive(Debug, Clone)]
 pub struct Update {
     name: String,
-    binary: Option<String>,
+    binaries: Vec<String>,
     repo: String,
     current: String,
     tag_prefix: Option<String>,
@@ -592,7 +622,7 @@ impl Update {
     pub fn new(name: &str, repo: &str, current: &str) -> Self {
         Self {
             name: name.to_owned(),
-            binary: None,
+            binaries: Vec::new(),
             repo: repo.to_owned(),
             current: current.to_owned(),
             tag_prefix: None,
@@ -605,8 +635,38 @@ impl Update {
 
     /// The binary in the archive, without `.exe`, when it is not named like
     /// the project.
+    ///
+    /// This replaces any binaries set with [`Update::binaries`].
     pub fn binary(mut self, binary: &str) -> Self {
-        self.binary = Some(binary.to_owned());
+        self.binaries = alloc::vec![binary.to_owned()];
+        self
+    }
+
+    /// The binaries in the archive, without `.exe`, when it holds more than
+    /// one. Should be those given to
+    /// [`Script::binaries`](crate::Script::binaries).
+    ///
+    /// The first is the running executable: the update fails when the archive
+    /// lacks it. The others are replaced where they exist beside it, and left
+    /// as they are when the archive lacks them. One which does not exist is not
+    /// added, since the user may have removed it, so a binary which is new in a
+    /// release is only installed by running `install.sh` again.
+    ///
+    /// An empty list updates the binary named after the project. This replaces
+    /// any binary set with [`Update::binary`].
+    ///
+    /// ```
+    /// use reinstallme::reinstall::Update;
+    ///
+    /// let update = Update::new("mediavert", "udoprog/mediavert", "0.1.0")
+    ///     .binaries(["mediavert", "bookvert", "audiovert"]);
+    /// ```
+    pub fn binaries<I>(mut self, binaries: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<String>,
+    {
+        self.binaries = binaries.into_iter().map(Into::into).collect();
         self
     }
 
@@ -714,18 +774,26 @@ impl Update {
             })?
             .clone();
 
-        let binary = self.binary.as_deref().unwrap_or(&self.name);
-
         Ok(Check::Available(Pending {
             client,
             name: self.name.clone(),
-            binary: format!("{binary}{EXE_SUFFIX}"),
+            binaries: self.file_names(),
             current: self.current.clone(),
             latest: latest.to_owned(),
             asset,
             exe,
             reporter: self.reporter.clone(),
         }))
+    }
+
+    /// The file names of the binaries, the running executable's first.
+    fn file_names(&self) -> Vec<String> {
+        let names = match self.binaries.as_slice() {
+            [] => core::slice::from_ref(&self.name),
+            names => names,
+        };
+
+        names.iter().map(|n| format!("{n}{EXE_SUFFIX}")).collect()
     }
 
     /// The blocking client applies `timeout` until the headers arrive, and then
@@ -792,7 +860,7 @@ pub enum Check {
 pub struct Pending {
     client: Client,
     name: String,
-    binary: String,
+    binaries: Vec<String>,
     current: String,
     latest: String,
     asset: Asset,
@@ -821,13 +889,15 @@ impl Pending {
         &self.exe
     }
 
-    /// Download the archive and replace the running executable with the
-    /// binary in it, reporting each step to the [`Reporter`] given to
-    /// [`Update::reporter`].
+    /// Download the archive and replace the running executable, and the others
+    /// of [`Update::binaries`] beside it, with the binaries in it. Each step is
+    /// reported to the [`Reporter`] given to [`Update::reporter`].
     ///
     /// If GitHub has a SHA-256 digest for the archive and the download does
-    /// not match it, or if nothing more of it arrives for a minute, the
-    /// executable is left as it is.
+    /// not match it, if nothing more of it arrives for a minute, or if a binary
+    /// cannot be extracted, nothing is replaced. The running executable is
+    /// replaced last. If that or one of the others fails after some have been
+    /// replaced, the error is [`Error::PartlyReplaced`].
     pub fn install(self) -> Result<(), Error> {
         self.install_with(&Real)
     }
@@ -928,11 +998,81 @@ impl Pending {
             });
         }
 
-        let new = work.join(&self.binary);
         self.reporter.emit(&Event::Extracting { name: &self.name });
-        extract_with(fs, &archive, &self.binary, &new)?;
-        self.reporter.emit(&Event::Replacing { exe: &self.exe });
-        replace_with(fs, &new, &self.exe)
+        let mut replaced = Vec::new();
+
+        for (new, exe) in self.extract_binaries(fs, &archive, work)? {
+            self.reporter.emit(&Event::Replacing { exe: &exe });
+
+            if let Err(error) = replace_with(fs, &new, &exe) {
+                if replaced.is_empty() {
+                    return Err(error);
+                }
+
+                return Err(Error::PartlyReplaced {
+                    replaced,
+                    source: Box::new(error),
+                });
+            }
+
+            replaced.push(exe);
+        }
+
+        Ok(())
+    }
+
+    /// Extract the binaries to be replaced into `work`. Returns the path of
+    /// each and of what it replaces.
+    ///
+    /// The running executable is last. Its version decides whether there is
+    /// something to update, so if another cannot be replaced, the next update
+    /// tries again.
+    fn extract_binaries<F>(
+        &self,
+        fs: &F,
+        archive: &Path,
+        work: &Path,
+    ) -> Result<Vec<(PathBuf, PathBuf)>, Error>
+    where
+        F: Filesystem,
+    {
+        let (binary, others) = self
+            .binaries
+            .split_first()
+            .ok_or_else(|| Error::MissingBinary {
+                path: archive.to_owned(),
+                binary: self.name.clone(),
+            })?;
+
+        let first = work.join(binary);
+        extract_with(fs, archive, binary, &first)?;
+
+        let mut files = Vec::new();
+
+        for name in others {
+            let new = work.join(name);
+            let exe = self.exe.with_file_name(name);
+
+            // Named twice, or what the running executable was renamed to.
+            if new == first || exe == self.exe || files.iter().any(|(other, _)| *other == new) {
+                continue;
+            }
+
+            match fs.canonicalize(&exe) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error(&exe)(error)),
+            }
+
+            match extract_with(fs, archive, name, &new) {
+                Ok(()) => files.push((new, exe)),
+                Err(Error::MissingBinary { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        files.push((first, self.exe.clone()));
+        Ok(files)
     }
 }
 
@@ -1130,7 +1270,7 @@ mod tests {
         Pending {
             client: Client::new(),
             name: "trug".into(),
-            binary: "trug".into(),
+            binaries: alloc::vec!["trug".into()],
             current: "0.1.0".into(),
             latest: "0.2.0".into(),
             asset: Asset {
@@ -1829,6 +1969,146 @@ mod tests {
             assert_eq!(fs.read("/bin/trug").unwrap(), b"old");
             assert_eq!(count(&fs, "/bin"), 1, "leftover files");
         }
+    }
+
+    #[test]
+    fn names_the_binaries() {
+        let update = || Update::new("trug", "udoprog/trug", "0.1.0");
+        let names = |update: Update| update.file_names();
+        let exe = |name: &str| format!("{name}{EXE_SUFFIX}");
+
+        assert_eq!(names(update()), [exe("trug")]);
+        assert_eq!(names(update().binary("qc")), [exe("qc")]);
+        assert_eq!(
+            names(update().binaries(["qc", "qd"])),
+            [exe("qc"), exe("qd")]
+        );
+        assert_eq!(names(update().binaries::<[&str; 0]>([])), [exe("trug")]);
+
+        // The last of `binary` and `binaries` wins.
+        assert_eq!(
+            names(update().binaries(["qc", "qd"]).binary("a")),
+            [exe("a")]
+        );
+        assert_eq!(names(update().binary("a").binaries(["qc"])), [exe("qc")]);
+    }
+
+    /// A `pending` which also updates `others`.
+    fn pending_with(others: &[&str]) -> Pending {
+        let mut pending = pending();
+        pending
+            .binaries
+            .extend(others.iter().map(|&name| name.into()));
+        pending
+    }
+
+    #[test]
+    fn installs_the_other_binaries() {
+        use std::sync::Mutex;
+
+        let (_, fs) = memory(&[
+            ("/bin/trug", b"old trug"),
+            ("/bin/trugctl", b"old trugctl"),
+            ("/bin/gone", b"old gone"),
+            ("/bin/unnamed", b"old unnamed"),
+        ]);
+        let data = tar_gz(&[
+            ("trug", b"new trug"),
+            ("trugctl", b"new trugctl"),
+            ("removed", b"new removed"),
+            ("unnamed", b"new unnamed"),
+        ]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut pending = pending_with(&["trugctl", "gone", "removed", "trugctl", "trug"]);
+        pending.reporter = Reporter::new({
+            let seen = seen.clone();
+            move |event| {
+                if let Event::Replacing { exe } = event {
+                    seen.lock().unwrap().push(exe.to_path_buf());
+                }
+            }
+        });
+
+        pending.install_from(&fs, || Ok((None, &data[..]))).unwrap();
+
+        assert_eq!(fs.read("/bin/trug").unwrap(), b"new trug");
+        assert_eq!(fs.read("/bin/trugctl").unwrap(), b"new trugctl");
+        assert_eq!(fs.read("/bin/gone").unwrap(), b"old gone");
+        assert_eq!(fs.read("/bin/unnamed").unwrap(), b"old unnamed");
+        assert!(!fs.exists("/bin/removed"));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Path::new("/bin/trugctl"), Path::new("/bin/trug")]
+        );
+    }
+
+    #[test]
+    fn updates_a_renamed_executable() {
+        let (_, fs) = memory(&[("/bin/trugctl", b"old"), ("/bin/trug", b"other")]);
+        let data = tar_gz(&[("trug", b"new trug"), ("trugctl", b"new trugctl")]);
+
+        // The running executable is `trug`, whatever its file is called.
+        let mut pending = pending_with(&["trugctl"]);
+        pending.exe = "/bin/trugctl".into();
+        pending.install_from(&fs, || Ok((None, &data[..]))).unwrap();
+        assert_eq!(fs.read("/bin/trugctl").unwrap(), b"new trug");
+        assert_eq!(fs.read("/bin/trug").unwrap(), b"other");
+    }
+
+    #[test]
+    fn broken_archives_keep_all_binaries() {
+        let good = tar_gz(&[("trugctl", b"new"), ("trug", b"new")]);
+        let lacking = tar_gz(&[("trugctl", b"new")]);
+
+        for data in [&lacking[..], &good[..good.len() / 2]] {
+            let (_, fs) = memory(&[("/bin/trug", b"old"), ("/bin/trugctl", b"old")]);
+            let result = pending_with(&["trugctl"]).install_from(&fs, || Ok((None, data)));
+
+            assert!(result.is_err());
+            assert_eq!(fs.read("/bin/trug").unwrap(), b"old");
+            assert_eq!(fs.read("/bin/trugctl").unwrap(), b"old");
+            assert_eq!(count(&fs, "/bin"), 2, "leftover files");
+        }
+    }
+
+    #[test]
+    fn says_which_binaries_were_replaced() {
+        let paths = ["/bin/a", "/bin/b", "/bin/trug"];
+        let data = tar_gz(&[("trug", b"new"), ("a", b"new"), ("b", b"new")]);
+        let mut partly = Vec::new();
+
+        // Fail each operation in turn until an install gets by without one.
+        for after in 0..1000 {
+            let (memory, fs) = memory(&paths.map(|path| (path, &b"old"[..])));
+            assert!(!memory.fail(after, 1));
+            let result = pending_with(&["a", "b"]).install_from(&fs, || Ok((None, &data[..])));
+            let failed = memory.fail(0, 0);
+
+            let new = paths
+                .iter()
+                .map(PathBuf::from)
+                .filter(|path| fs.read(path).unwrap() == b"new")
+                .collect::<Vec<_>>();
+
+            match result {
+                Ok(()) => assert_eq!(new.len(), 3, "after {after}"),
+                Err(Error::PartlyReplaced { replaced, source }) => {
+                    assert_eq!(new, replaced, "after {after}");
+                    assert!(matches!(*source, Error::Io { .. }), "{source}");
+                    partly.push(replaced.len());
+                }
+                Err(_) => assert!(new.is_empty(), "after {after}"),
+            }
+
+            if !failed {
+                partly.dedup();
+                assert_eq!(partly, [1, 2]);
+                return;
+            }
+        }
+
+        panic!("every install failed");
     }
 
     #[test]

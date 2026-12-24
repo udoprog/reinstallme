@@ -101,7 +101,7 @@
 //! With the `reinstall` feature, the [`reinstall` module](crate::reinstall)
 //! gives an app its own `update` subcommand: it finds the latest of the same
 //! releases, downloads the archive for the running platform and replaces the
-//! running binary with it.
+//! running binary, and the others you name, with those in it.
 //!
 //! It works in the real filesystem, or in any other which implements
 //! [`Filesystem`](crate::fs::Filesystem). To test an update in memory, it is
@@ -328,6 +328,10 @@ impl Script {
     /// lacks it. The others are installed when the archive has them and
     /// skipped otherwise. An empty list installs the binary named after the
     /// project. This replaces any binary set with [`Script::binary`].
+    ///
+    /// An app which updates itself with the `reinstall` feature should give the
+    /// same list to [`Update::binaries`](crate::reinstall::Update::binaries).
+    /// Otherwise an update leaves all but the running one at the old version.
     ///
     /// ```
     /// use reinstallme::{Arch, Os, Platform, Script};

@@ -103,7 +103,7 @@ assert!(script.starts_with("#!/bin/sh\n"));
 With the `reinstall` feature, the [`reinstall` module][crate::reinstall]
 gives an app its own `update` subcommand: it finds the latest of the same
 releases, downloads the archive for the running platform and replaces the
-running binary with it.
+running binary, and the others you name, with those in it.
 
 It works in the real filesystem, or in any other which implements
 [`Filesystem`][crate::fs::Filesystem]. To test an update in memory, it is
