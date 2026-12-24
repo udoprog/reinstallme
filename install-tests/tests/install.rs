@@ -582,19 +582,142 @@ fn cuts(script: &str) -> Vec<usize> {
 }
 
 #[test]
-fn a_script_cut_short_does_no_damage() {
+fn a_script_cut_short_does_nothing() {
     let machine = Machine::new("short")
         .release("udoprog/trug", &[Release::trug("0.2.0")])
         .installed("trug", "old");
     let script = trug().render().unwrap();
+    let call = script.rfind("main \"$@\"").unwrap();
 
     for cut in cuts(&script) {
-        machine.run(&script[..cut]);
+        let outcome = machine.run(&script[..cut]);
 
-        let binaries = machine.binaries();
+        // All of the script but for its arguments, or for its last line break.
+        if matches!(
+            &script[call.min(cut)..cut],
+            "main" | "main " | "main \"$@\""
+        ) {
+            outcome.succeeded();
+            assert_eq!(machine.binaries(), pairs(&[("trug", "0.2.0")]));
+            fs::write(machine.dir().join("trug"), "old").unwrap();
+            fs::remove_file(machine.root.join("web/requests")).unwrap();
+        } else {
+            // Not empty, since a `set -eu` cut to `set` lists the variables.
+            assert!(!outcome.stdout.contains("trug-install:"), "cut at {cut}");
+            assert_eq!(machine.requests(), [""; 0], "cut at {cut}");
+            assert_eq!(machine.binaries(), pairs(&[("trug", "old")]));
+        }
+
+        machine.assert_no_temporary_files();
+    }
+}
+
+#[test]
+fn signals_stop_the_script() {
+    for (signal, code) in [("HUP", 129), ("INT", 130), ("TERM", 143)] {
+        let machine = Machine::new(signal)
+            .release("udoprog/trug", &[Release::trug("0.2.0")])
+            .installed("trug", "old");
+
+        let download = machine.download("udoprog/trug", "0.2.0", &archive("trug-0"));
+        fs::write(beside(&download, "signal"), signal).unwrap();
+
+        let outcome = machine.install(trug());
+        assert_eq!(outcome.code, Some(code), "{}", outcome.stderr);
+        assert_eq!(machine.binaries(), pairs(&[("trug", "old")]));
+        machine.assert_no_temporary_files();
+    }
+}
+
+fn three_binaries() -> Release {
+    Release::new("0.2.0").asset(
+        &archive("mediavert-0.2.0"),
+        &[
+            ("mediavert", "new mediavert"),
+            ("bookvert", "new bookvert"),
+            ("audiovert", "new audiovert"),
+        ],
+    )
+}
+
+#[test]
+fn a_signal_between_binaries_leaves_each_whole() {
+    let machine = Machine::new("between")
+        .release("udoprog/mediavert", &[three_binaries()])
+        .installed("mediavert", "old mediavert")
+        .installed("bookvert", "old bookvert")
+        .env("STAND_IN_SIGNAL", "TERM");
+    machine.stand_in("mv");
+
+    let outcome = machine.install(mediavert());
+    assert_eq!(outcome.code, Some(143), "{}", outcome.stderr);
+    assert_eq!(
+        machine.binaries(),
+        pairs(&[("bookvert", "old bookvert"), ("mediavert", "new mediavert")])
+    );
+    machine.assert_no_temporary_files();
+}
+
+#[test]
+fn a_full_disk_keeps_the_installed_binary() {
+    let machine = Machine::new("full")
+        .release("udoprog/trug", &[Release::trug("0.2.0")])
+        .installed("trug", "old");
+    machine.stand_in("cp");
+
+    machine.install(trug()).failed("could not write to");
+    assert_eq!(machine.binaries(), pairs(&[("trug", "old")]));
+    machine.assert_no_temporary_files();
+}
+
+#[test]
+fn refuses_to_replace_a_directory() {
+    let machine = Machine::new("directory")
+        .release("udoprog/mediavert", &[three_binaries()])
+        .installed("mediavert", "old mediavert");
+    let directory = machine.dir().join("audiovert");
+    fs::create_dir(&directory).unwrap();
+
+    // Nothing is replaced, though the others could be.
+    machine
+        .install(mediavert())
+        .failed("audiovert is a directory");
+    fs::remove_dir(&directory).unwrap();
+    assert_eq!(machine.binaries(), pairs(&[("mediavert", "old mediavert")]));
+    machine.assert_no_temporary_files();
+}
+
+#[test]
+fn names_a_missing_program() {
+    for tool in ["awk", "tar"] {
+        let machine =
+            Machine::new(&format!("no-{tool}")).release("udoprog/trug", &[Release::trug("0.2.0")]);
+        machine.remove_tool(tool);
+        machine.install(trug()).failed(&format!("need {tool}"));
+    }
+}
+
+#[test]
+fn ignores_trailing_slashes() {
+    for (n, (dir, path)) in [("bin//", "bin"), ("bin", "bin/"), ("bin/", "bin/")]
+        .into_iter()
+        .enumerate()
+    {
+        let machine = Machine::new(&format!("slashes-{n}"))
+            .release("udoprog/trug", &[Release::trug("0.2.0")]);
+        let root = machine.root.display().to_string();
+        let machine = machine
+            .env("TRUG_INSTALL_DIR", format!("{root}/{dir}"))
+            .env("PATH", format!("{root}/path:{root}/{path}"));
+
+        let outcome = machine.install(trug());
+        outcome.succeeded();
         assert!(
-            binaries == pairs(&[("trug", "old")]) || binaries == pairs(&[("trug", "0.2.0")]),
-            "cut at {cut}: {binaries:?}"
+            outcome
+                .stdout
+                .ends_with(&format!("installed {root}/bin/trug\n")),
+            "{}",
+            outcome.stdout
         );
     }
 }

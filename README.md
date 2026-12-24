@@ -42,12 +42,13 @@ with the binaries at the archive root. Their tags are the bare version
 project's name (`trug-0.1.4`), as tagged for a crate in a workspace;
 releases of other crates in the same repository are skipped.
 
-The rendered script is plain POSIX `sh` that needs only `tar` and `curl`
-or `wget`. It works out the machine's `<arch>-<os>`, refuses platforms you
-do not build for with a clear error, asks the GitHub API for the newest
-release (or the one `<PROJECT>_VERSION` names), downloads the matching
-archive, installs the binaries and warns when the install directory is
-not on `PATH`.
+The rendered script is plain POSIX `sh` that needs only `tar`, `awk` and
+`curl` or `wget`. It works out the machine's `<arch>-<os>`, refuses
+platforms you do not build for with a clear error, asks the GitHub API for
+the newest release (or the one `<PROJECT>_VERSION` names), downloads the
+matching archive, installs the binaries and warns when the install directory
+is not on `PATH`. A script which is interrupted or only partly downloaded
+leaves the installed binaries as they were, or replaced whole.
 
 <br>
 

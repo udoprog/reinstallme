@@ -88,53 +88,87 @@ pick_tag() {
         '
 }
 
-# main
-command -v tar >/dev/null 2>&1 || die "need tar"
-command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || die "need curl or wget"
+# Removes the temporary files, however the script ends.
+cleanup() {
+    trap '' HUP INT TERM
+    if [ -n "$stage" ]; then rm -rf "$stage"; fi
+    if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
+}
 
-platform=$(detect_platform)
-dir=${TRACK_INSTALL_DIR:-$HOME/.local/bin}
-version=${TRACK_VERSION:-}
+# Called on the last line, so that a script cut short does nothing.
+main() {
+    command -v tar >/dev/null 2>&1 || die "need tar"
+    command -v awk >/dev/null 2>&1 || die "need awk"
+    command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || die "need curl or wget"
 
-if [ -n "$version" ]; then
-    say "looking up release $version"
+    platform=$(detect_platform)
+    dir=${TRACK_INSTALL_DIR:-$HOME/.local/bin}
+    version=${TRACK_VERSION:-}
 
-    # A bare version may be tagged with the prefix or without it.
-    case "$version" in
-    track-*) set -- "$version" ;;
-    *) set -- "track-$version" "$version" ;;
-    esac
-else
-    say "looking up the latest release"
-    releases=$(fetch "$api?per_page=100") || die "could not read $api"
-    tag=$(printf '%s\n' "$releases" | pick_tag) || true
-    [ -n "$tag" ] || die "no release of track found in $repo"
-    set -- "$tag"
-fi
+    while [ "$dir" != / ] && [ "$dir" != "${dir%/}" ]; do
+        dir=${dir%/}
+    done
 
-release=
-for tag in "$@"; do
-    release=$(fetch "$api/tags/$tag" 2>/dev/null) && break
+    if [ -n "$version" ]; then
+        say "looking up release $version"
+
+        # A bare version may be tagged with the prefix or without it.
+        case "$version" in
+        track-*) set -- "$version" ;;
+        *) set -- "track-$version" "$version" ;;
+        esac
+    else
+        say "looking up the latest release"
+        releases=$(fetch "$api?per_page=100") || die "could not read $api"
+        tag=$(printf '%s\n' "$releases" | pick_tag) || true
+        [ -n "$tag" ] || die "no release of track found in $repo"
+        set -- "$tag"
+    fi
+
     release=
-done
+    for tag in "$@"; do
+        release=$(fetch "$api/tags/$tag" 2>/dev/null) && break
+        release=
+    done
 
-[ -n "$release" ] || die "could not read release ${version:-$tag} from $api/tags"
-url=$(printf '%s\n' "$release" | pick_asset "$platform") || true
-[ -n "$url" ] || die "no prebuilt track for $platform in release $tag"
+    [ -n "$release" ] || die "could not read release ${version:-$tag} from $api/tags"
+    url=$(printf '%s\n' "$release" | pick_asset "$platform") || true
+    [ -n "$url" ] || die "no prebuilt track for $platform in release $tag"
 
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+    tmp=
+    stage=
+    trap cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    tmp=$(mktemp -d)
 
-say "downloading $url"
-fetch "$url" "$tmp/track.tar.gz" || die "download failed"
-tar -xzf "$tmp/track.tar.gz" -C "$tmp" track || die "archive has no track binary"
+    say "downloading $url"
+    fetch "$url" "$tmp/track.tar.gz" || die "download failed"
+    mkdir "$tmp/extract"
+    tar -xzf "$tmp/track.tar.gz" -C "$tmp/extract" track || die "archive has no track binary"
 
-mkdir -p "$dir"
-mv "$tmp/track" "$dir/track"
-chmod +x "$dir/track"
-say "installed $dir/track"
+    # Staged inside $dir, so that renaming replaces each binary in one step.
+    mkdir -p "$dir" || die "could not create $dir"
+    stage=$(mktemp -d "$dir/.track-install.XXXXXX") || die "could not write to $dir"
 
-case ":$PATH:" in
-*":$dir:"*) ;;
-*) say "warning: $dir is not on your PATH; add it to your shell profile" ;;
-esac
+    for bin in track; do
+        [ -f "$tmp/extract/$bin" ] || continue
+        [ ! -d "$dir/$bin" ] || die "$dir/$bin is a directory"
+        cp "$tmp/extract/$bin" "$stage/$bin" || die "could not write to $dir"
+        chmod +x "$stage/$bin"
+    done
+
+    for bin in track; do
+        [ -f "$stage/$bin" ] || continue
+        mv -f "$stage/$bin" "$dir/$bin" || die "could not replace $dir/$bin"
+        say "installed $dir/$bin"
+    done
+
+    case ":$PATH:" in
+    *":$dir:"* | *":$dir/:"*) ;;
+    *) say "warning: $dir is not on your PATH; add it to your shell profile" ;;
+    esac
+}
+
+main "$@"

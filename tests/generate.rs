@@ -138,8 +138,8 @@ fn tag_prefix() {
         .unwrap();
 
     assert!(script.contains("tag ~ /^trug-v?[0-9]/"));
-    assert!(script.contains("    trug-*) set -- \"$version\" ;;\n"));
-    assert!(script.contains("    *) set -- \"trug-$version\" \"$version\" ;;\n"));
+    assert!(script.contains("        trug-*) set -- \"$version\" ;;\n"));
+    assert!(script.contains("        *) set -- \"trug-$version\" \"$version\" ;;\n"));
 
     let script = Script::new("trug", "udoprog/trug")
         .platform(X86_64_LINUX)

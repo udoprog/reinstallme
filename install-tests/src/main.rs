@@ -6,6 +6,9 @@
 //! `$STAND_IN_ROOT/requests`. Beside a file, `<file>.cut` makes the transfer
 //! fail once the file has been sent, and `<file>.signal` holds a signal which
 //! is then sent to the script.
+//!
+//! `cp` runs out of space halfway. `mv` renames within one directory and what
+//! is below it, and then sends the script `$STAND_IN_SIGNAL`.
 
 use std::env;
 use std::ffi::OsString;
@@ -22,6 +25,8 @@ fn main() -> ExitCode {
     let result = match program.file_name().and_then(|name| name.to_str()) {
         Some("curl") => curl(&args),
         Some("wget") => wget(&args),
+        Some("cp") => cp(&args),
+        Some("mv") => mv(&args),
         name => Err(io::Error::other(format!("cannot stand in for {name:?}"))),
     };
 
@@ -50,6 +55,35 @@ fn wget(args: &[OsString]) -> io::Result<()> {
     match args {
         [q, o, to, url] if q == "-q" && o == "-O" => fetch(url, Some(to).filter(|to| *to != "-")),
         _ => Err(unexpected(args)),
+    }
+}
+
+fn cp(args: &[OsString]) -> io::Result<()> {
+    let [from, to] = args else {
+        return Err(unexpected(args));
+    };
+
+    let data = fs::read(from)?;
+    let (half, _) = data.split_at(data.len() / 2);
+    fs::write(to, half)?;
+    Err(io::Error::from(io::ErrorKind::StorageFull))
+}
+
+fn mv(args: &[OsString]) -> io::Result<()> {
+    let (from, to) = match args {
+        [f, from, to] if f == "-f" => (Path::new(from), Path::new(to)),
+        _ => return Err(unexpected(args)),
+    };
+
+    if !to.parent().is_some_and(|dir| from.starts_with(dir)) {
+        return Err(io::Error::from(io::ErrorKind::CrossesDevices));
+    }
+
+    fs::rename(from, to)?;
+
+    match env::var("STAND_IN_SIGNAL") {
+        Ok(signal) => signal_script(&signal),
+        Err(_) => Ok(()),
     }
 }
 
