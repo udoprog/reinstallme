@@ -104,11 +104,16 @@
 //! running binary with it.
 //!
 //! It works in the real filesystem, or in any other which implements
-//! [`Filesystem`](crate::fs::Filesystem). The `terrarium09` feature implements
-//! it for [terrarium] `0.9`, to test an update in memory, and needs Rust 1.95.
+//! [`Filesystem`](crate::fs::Filesystem). To test an update in memory, it is
+//! implemented for [terrarium]:
+//!
+//! * `terrarium-core1` is the feature for terrarium `0.10` and later, through
+//!   [terrarium-core] `1.0`.
+//! * `terrarium09` is the feature for terrarium `0.9`, and needs Rust 1.95.
 //!
 //! [reinstallme-trug]: https://docs.rs/reinstallme-trug
-//! [terrarium]: https://docs.rs/terrarium/0.9
+//! [terrarium]: https://docs.rs/terrarium
+//! [terrarium-core]: https://docs.rs/terrarium-core/1
 //! [trug]: https://crates.io/crates/trug
 
 #![no_std]

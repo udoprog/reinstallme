@@ -1,10 +1,12 @@
 //! The filesystem which [`reinstall`](crate::reinstall) works in.
 //!
-//! [`Real`] is used unless another [`Filesystem`] is given. With the
-//! `terrarium09` feature, the `Filesystem` of [terrarium] `0.9` is one too, so
-//! an update can be tested in memory or staged.
+//! [`Real`] is used unless another [`Filesystem`] is given. The `Filesystem` of
+//! [terrarium] is one too, so an update can be tested in memory or staged: with
+//! the `terrarium-core1` feature that of terrarium `0.10` and later, which is
+//! in [terrarium-core] `1.0`, and with `terrarium09` that of `0.9`.
 //!
-//! [terrarium]: https://docs.rs/terrarium/0.9
+//! [terrarium]: https://docs.rs/terrarium
+//! [terrarium-core]: https://docs.rs/terrarium-core/1
 
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -107,55 +109,70 @@ impl Filesystem for Real {
     }
 }
 
-#[cfg(any(test, feature = "terrarium09"))]
-impl Filesystem for terrarium09::Filesystem {
-    type File = terrarium09::File;
+#[cfg(any(test, feature = "terrarium09", feature = "terrarium-core1"))]
+macro_rules! terrarium {
+    ($terrarium:ident, $set_mode:expr) => {
+        impl Filesystem for $terrarium::Filesystem {
+            type File = $terrarium::File;
 
-    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-        self.canonicalize(path)
-    }
+            fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+                self.canonicalize(path)
+            }
 
-    fn open(&self, path: &Path) -> io::Result<Self::File> {
-        self.open(path)
-    }
+            fn open(&self, path: &Path) -> io::Result<Self::File> {
+                self.open(path)
+            }
 
-    fn create(&self, path: &Path) -> io::Result<Self::File> {
-        // Its own `create` fails if there already is a file.
-        self.open_with(
-            path,
-            terrarium09::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true),
-        )
-    }
+            fn create(&self, path: &Path) -> io::Result<Self::File> {
+                // The `create` of 0.9 fails if there already is a file.
+                self.open_with(
+                    path,
+                    $terrarium::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true),
+                )
+            }
 
-    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-        self.create_dir_all(path)
-    }
+            fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+                self.create_dir_all(path)
+            }
 
-    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
-        self.remove_dir_all(path)
-    }
+            fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+                self.remove_dir_all(path)
+            }
 
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.remove_file(path)
-    }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                self.remove_file(path)
+            }
 
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.rename(from, to)
-    }
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.rename(from, to)
+            }
 
-    #[cfg(unix)]
-    fn set_executable(&self, path: &Path) -> io::Result<()> {
-        self.set_mode(path, 0o755)
-    }
+            #[cfg(unix)]
+            fn set_executable(&self, path: &Path) -> io::Result<()> {
+                let set_mode: fn(&Self, &Path, u32) -> io::Result<()> = $set_mode;
+                set_mode(self, path, 0o755)
+            }
 
-    #[cfg(not(unix))]
-    fn set_executable(&self, _: &Path) -> io::Result<()> {
-        Ok(())
-    }
+            #[cfg(not(unix))]
+            fn set_executable(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+        }
+    };
 }
+
+#[cfg(any(test, feature = "terrarium09"))]
+terrarium!(terrarium09, |fs, path, mode| fs.set_mode(path, mode));
+
+#[cfg(any(test, feature = "terrarium-core1"))]
+terrarium!(terrarium_core1, |fs, path, mode| {
+    use terrarium_core1::unix::PermissionsExt;
+
+    fs.set_permissions(path, terrarium_core1::Permissions::from_mode(mode))
+});
 
 #[cfg(test)]
 mod tests {
@@ -232,5 +249,22 @@ mod tests {
         let fs = terrarium09::Filesystem::from(terrarium09::Memory::new());
         fs.create_dir_all("/dir").unwrap();
         conforms(&fs, Path::new("/dir"));
+    }
+
+    #[test]
+    fn terrarium_core() {
+        let fs = terrarium010::Filesystem::from(terrarium010::Memory::new());
+        fs.create_dir_all("/dir").unwrap();
+        conforms(&fs, Path::new("/dir"));
+
+        #[cfg(unix)]
+        {
+            use terrarium010::unix::PermissionsExt;
+
+            fs.write("/dir/run", b"").unwrap();
+            Filesystem::set_executable(&fs, Path::new("/dir/run")).unwrap();
+            let mode = fs.metadata("/dir/run").unwrap().permissions().mode();
+            assert_eq!(mode, 0o755);
+        }
     }
 }
