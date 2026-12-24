@@ -31,14 +31,15 @@
 //! * `windows`: `zip` (default) tells Windows users to download the zip from
 //!   the releases, `none` leaves Windows out, and a table
 //!   `{ note = [...], hint = "..." }` gives the header lines and the error
-//!   hint.
+//!   hint, a single line in which `$repo` stands for the repository.
 //! * `binary`: the installed binary, when it is not named after the project.
 //! * `binaries`: the binaries installed, when the release archive holds
 //!   several, like `["mediavert", "bookvert", "audiovert"]`. The first must be
 //!   in the archive; the others are installed when present. Not together with
 //!   `binary`.
 //! * `detect`: operating systems to recognise without a release for them.
-//! * `os_note`: a note added to the error for unsupported operating systems.
+//! * `os_note`: a note added to the error for unsupported operating systems, in
+//!   a single line.
 //! * `asset_prefix`: only pick release archives named
 //!   `<name>-...-<platform>.tar.gz`. They are always preferred, but without
 //!   this a release which has none falls back to its first archive for the
@@ -289,11 +290,14 @@ fn github_repo(url: &str) -> Option<String> {
         .strip_prefix("https://github.com/")
         .or_else(|| url.strip_prefix("http://github.com/"))
         .or_else(|| url.strip_prefix("git@github.com:"))?;
-    let rest = rest.trim_end_matches('/');
-    let rest = rest.strip_suffix(".git").unwrap_or(rest);
-    let (owner, name) = rest.split_once('/')?;
 
-    if owner.is_empty() || name.is_empty() || name.contains('/') {
+    // Anything further is a path in the repository, like `/tree/main/crates/x`.
+    let mut segments = rest.split('/');
+    let owner = segments.next()?;
+    let name = segments.next()?;
+    let name = name.strip_suffix(".git").unwrap_or(name);
+
+    if owner.is_empty() || name.is_empty() {
         return None;
     }
 

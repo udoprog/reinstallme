@@ -222,8 +222,9 @@ pub enum Version {
 pub struct Windows {
     /// Comment lines in the script header, without the leading `# `.
     pub note: Vec<String>,
-    /// What the error tells a Windows user to do instead. May refer to the
-    /// shell variable `$repo`.
+    /// What the error tells a Windows user to do instead, in a single line.
+    /// `$repo` stands for the repository, `owner/name`; anything else is shown
+    /// as it is.
     pub hint: String,
 }
 
@@ -244,8 +245,10 @@ impl Default for Windows {
 pub enum Error {
     /// The repository is not of the form `owner/name`.
     Repo(String),
-    /// A name contains characters that are not safe to put in the script.
+    /// A name is not safe to put in the script.
     Name(String),
+    /// A text put in an error message has a line break.
+    LineBreak(String),
     /// No non-Windows platforms are configured.
     NoPlatforms,
 }
@@ -256,8 +259,9 @@ impl fmt::Display for Error {
             Error::Repo(repo) => write!(f, "repository `{repo}` is not of the form `owner/name`"),
             Error::Name(name) => write!(
                 f,
-                "`{name}` must be non-empty ASCII alphanumerics, `-` or `_`"
+                "`{name}` must be non-empty ASCII alphanumerics, `-` or `_`, and not start with `-`"
             ),
+            Error::LineBreak(text) => write!(f, "{text:?} must be a single line"),
             Error::NoPlatforms => write!(f, "no platforms the script can install on"),
         }
     }
@@ -287,6 +291,8 @@ impl Script {
     /// The script's header gives its address as
     /// `https://<owner>.github.io/<repository>/install.sh`, the repository's
     /// GitHub Pages site.
+    /// Its variables are named after the project in upper case, with `_` for
+    /// `-` and in front of a leading digit: `7zip` has `_7ZIP_VERSION`.
     pub fn new(name: impl Into<String>, repo: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -367,7 +373,7 @@ impl Script {
     }
 
     /// A note appended in parentheses to the error for unsupported operating
-    /// systems, like `wolo requires Linux`.
+    /// systems, in a single line like `wolo requires Linux`.
     pub fn os_note(mut self, note: impl Into<String>) -> Self {
         self.os_note = Some(note.into());
         self
@@ -425,12 +431,14 @@ impl Script {
         let has_os =
             |os: Os| self.platforms.iter().any(|p| p.os == os) || self.detect.contains(&os);
 
-        let env: String = name
-            .chars()
-            .map(|c| match c {
+        let digit = name.starts_with(|c: char| c.is_ascii_digit());
+        let env: String = digit
+            .then_some('_')
+            .into_iter()
+            .chain(name.chars().map(|c| match c {
                 '-' => '_',
                 c => c.to_ascii_uppercase(),
-            })
+            }))
             .collect();
 
         let mut out = String::new();
@@ -472,7 +480,9 @@ impl Script {
 
         if let Some(windows) = &self.windows {
             for note in &windows.note {
-                line(&alloc::format!("# {note}"));
+                for note in note.trim_end_matches(['\r', '\n']).split('\n') {
+                    line(&alloc::format!("# {}", note.trim_end_matches('\r')));
+                }
             }
         }
 
@@ -498,12 +508,12 @@ impl Script {
         if let Some(windows) = &self.windows {
             line(&alloc::format!(
                 "    MINGW* | MSYS* | CYGWIN*) die \"this script does not support Windows; {}\" ;;",
-                windows.hint
+                quoted(&windows.hint, "repo")?
             ));
         }
 
         let os_note = match &self.os_note {
-            Some(note) => alloc::format!(" ({note})"),
+            Some(note) => alloc::format!(" ({})", quoted(note, "")?),
             None => String::new(),
         };
 
@@ -548,8 +558,38 @@ impl Script {
     }
 }
 
+/// Escape `text` to be shown as it is by a double-quoted string in the script,
+/// but for references to `variable`, if not empty.
+fn quoted(text: &str, variable: &str) -> Result<String, Error> {
+    if text.contains(['\r', '\n']) {
+        return Err(Error::LineBreak(String::from(text)));
+    }
+
+    let mut out = String::new();
+    let mut chars = text.chars();
+
+    while let Some(c) = chars.next() {
+        let expanded = c == '$'
+            && !variable.is_empty()
+            && chars.as_str().strip_prefix(variable).is_some_and(|rest| {
+                !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            });
+
+        if matches!(c, '"' | '`' | '\\' | '$') && !expanded {
+            out.push('\\');
+        }
+
+        out.push(c);
+    }
+
+    Ok(out)
+}
+
+/// Check the name of a project, a binary or a tag's prefix, or with `dot` a
+/// part of the repository.
 fn checked(name: &str, dot: bool) -> Result<&str, Error> {
     let valid = !name.is_empty()
+        && (dot || !name.starts_with('-'))
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || (dot && c == '.'));

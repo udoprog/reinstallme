@@ -111,6 +111,26 @@ fn errors() {
         Err(Error::Name(_))
     ));
     assert!(matches!(base().binary("a b").render(), Err(Error::Name(_))));
+    assert!(matches!(base().binary("-qc").render(), Err(Error::Name(_))));
+    assert!(matches!(
+        Script::new("-trug", "udoprog/trug")
+            .platform(X86_64_LINUX)
+            .render(),
+        Err(Error::Name(_))
+    ));
+    assert!(matches!(
+        base().os_note("one\ntwo").render(),
+        Err(Error::LineBreak(_))
+    ));
+    assert!(matches!(
+        base()
+            .windows(Some(Windows {
+                hint: "one\r\ntwo".into(),
+                ..Windows::default()
+            }))
+            .render(),
+        Err(Error::LineBreak(_))
+    ));
     assert_eq!(
         Script::new("trug", "udoprog/trug")
             .platform(Platform::new(Arch::X86_64, Os::Windows))
@@ -128,6 +148,20 @@ fn dashed_name_env() {
 
     assert!(script.contains("${MY_TOOL_INSTALL_DIR:-$HOME/.local/bin}"));
     assert!(script.contains("https://someone.github.io/my-tool/install.sh"));
+}
+
+#[test]
+fn note_lines_are_comments() {
+    let script = Script::new("trug", "udoprog/trug")
+        .platform(X86_64_LINUX)
+        .windows(Some(Windows {
+            note: vec!["one\r\ntwo\n".into(), String::new(), "three".into()],
+            ..Windows::default()
+        }))
+        .render()
+        .unwrap();
+
+    assert!(script.contains("latest.\n# one\n# two\n# \n# three\n\nset -eu\n"));
 }
 
 #[test]

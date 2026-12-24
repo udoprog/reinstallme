@@ -10,7 +10,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use reinstallme::{Arch, Os, Platform, Script};
+use reinstallme::{Arch, Os, Platform, Script, Windows};
 
 /// The programs the script finds, beside `curl` or `wget`.
 const TOOLS: &[&str] = &[
@@ -730,6 +730,53 @@ fn ignores_trailing_slashes() {
             outcome.stdout
         );
     }
+}
+
+#[test]
+fn notes_are_shown_as_written() {
+    const TEXT: &str = r#"run `touch PWNED` or $(touch PWNED), "$HOME" \ \n $repository $"#;
+
+    let script = || {
+        Script::new("trug", "udoprog/trug")
+            .platform(Platform::new(Arch::X86_64, Os::Linux))
+            .os_note(TEXT)
+            .windows(Some(Windows {
+                note: vec!["one\ntouch PWNED".into()],
+                hint: format!("{TEXT} $repo/$repo"),
+            }))
+    };
+
+    for (os, message) in [
+        (
+            "Plan9",
+            format!("no prebuilt trug for x86_64-Plan9 ({TEXT})\n"),
+        ),
+        (
+            "MINGW64_NT",
+            format!("not support Windows; {TEXT} udoprog/trug/udoprog/trug\n"),
+        ),
+    ] {
+        let machine = Machine::new(os).env("STAND_IN_OS", os);
+        machine.stand_in("uname");
+        // Any program the text could run.
+        symlink(find("touch"), machine.root.join("path/touch")).unwrap();
+
+        machine.install(script()).failed(&message);
+        assert!(!machine.root.join("PWNED").exists());
+    }
+}
+
+#[test]
+fn installs_a_project_named_with_a_digit() {
+    let release = Release::new("0.2.0").asset(&archive("7zip-0.2.0"), &[("7zip", "new")]);
+    let machine = Machine::new("digit").release("udoprog/7zip", &[release]);
+    let dir = machine.root.join("bin");
+    let machine = machine.env("_7ZIP_INSTALL_DIR", dir.to_str().unwrap());
+
+    machine
+        .install(Script::new("7zip", "udoprog/7zip").platform(platform()))
+        .succeeded();
+    assert_eq!(binaries(&dir), pairs(&[("7zip", "new")]));
 }
 
 /// What `update` picks from the releases of `trug` which the script is given.

@@ -8,7 +8,8 @@
 //! is then sent to the script.
 //!
 //! `cp` runs out of space halfway. `mv` renames within one directory and what
-//! is below it, and then sends the script `$STAND_IN_SIGNAL`.
+//! is below it, and then sends the script `$STAND_IN_SIGNAL`. `uname` names the
+//! system `$STAND_IN_OS`.
 
 use std::env;
 use std::ffi::OsString;
@@ -27,6 +28,7 @@ fn main() -> ExitCode {
         Some("wget") => wget(&args),
         Some("cp") => cp(&args),
         Some("mv") => mv(&args),
+        Some("uname") => uname(&args),
         name => Err(io::Error::other(format!("cannot stand in for {name:?}"))),
     };
 
@@ -85,6 +87,16 @@ fn mv(args: &[OsString]) -> io::Result<()> {
         Ok(signal) => signal_script(&signal),
         Err(_) => Ok(()),
     }
+}
+
+fn uname(args: &[OsString]) -> io::Result<()> {
+    match args {
+        [s] if s == "-s" => println!("{}", env::var("STAND_IN_OS").map_err(io::Error::other)?),
+        [m] if m == "-m" => println!("x86_64"),
+        _ => return Err(unexpected(args)),
+    }
+
+    Ok(())
 }
 
 fn fetch(url: &OsString, to: Option<&OsString>) -> io::Result<()> {

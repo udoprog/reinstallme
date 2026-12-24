@@ -78,6 +78,35 @@ fn missing_repo() {
 }
 
 #[test]
+fn repo_from_package() {
+    for (url, repo) in [
+        ("https://github.com/udoprog/trug.git", Some("udoprog/trug")),
+        ("https://github.com/udoprog/trug/", Some("udoprog/trug")),
+        ("git@github.com:udoprog/trug.git", Some("udoprog/trug")),
+        (
+            "https://github.com/udoprog/trug/tree/main/crates/x",
+            Some("udoprog/trug"),
+        ),
+        ("https://github.com/udoprog", None),
+        ("https://github.com//trug", None),
+    ] {
+        let input = parse(&format!(
+            r#"{{
+                "config": {{ "platforms": ["x86_64-linux"] }},
+                "package": {{ "name": "trug", "version": "0.1.3", "repository": "{url}" }}
+            }}"#
+        ));
+
+        match (render(&input), repo) {
+            (Ok(script), Some(repo)) => {
+                assert!(script.contains(&format!("repo=\"{repo}\"\n")), "{url}");
+            }
+            (result, repo) => assert_eq!(result.is_ok(), repo.is_some(), "{url}"),
+        }
+    }
+}
+
+#[test]
 fn missing_platforms() {
     let input = parse(r#"{ "config": { "name": "trug", "repo": "udoprog/trug" } }"#);
     let error = render(&input).unwrap_err();

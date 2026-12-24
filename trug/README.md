@@ -34,14 +34,15 @@ module's `dir` in `dist`.
 * `windows`: `zip` (default) tells Windows users to download the zip from
   the releases, `none` leaves Windows out, and a table
   `{ note = [...], hint = "..." }` gives the header lines and the error
-  hint.
+  hint, a single line in which `$repo` stands for the repository.
 * `binary`: the installed binary, when it is not named after the project.
 * `binaries`: the binaries installed, when the release archive holds
   several, like `["mediavert", "bookvert", "audiovert"]`. The first must be
   in the archive; the others are installed when present. Not together with
   `binary`.
 * `detect`: operating systems to recognise without a release for them.
-* `os_note`: a note added to the error for unsupported operating systems.
+* `os_note`: a note added to the error for unsupported operating systems, in
+  a single line.
 * `asset_prefix`: only pick release archives named
   `<name>-...-<platform>.tar.gz`. They are always preferred, but without
   this a release which has none falls back to its first archive for the
