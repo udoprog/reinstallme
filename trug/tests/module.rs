@@ -129,11 +129,11 @@ fn custom_windows_and_options() {
     );
 
     let script = render(&input).unwrap();
-    assert!(script.contains("tag ~ /^wolo-cli-v?[0-9]/"));
+    assert!(script.contains("tag ~ /^wolo-cli-v?[0-9]+"));
     assert!(script.contains("Darwin) os=macos"));
     assert!(script.contains("(wolo requires Linux)"));
     assert!(!script.contains("Windows"));
-    assert!(script.contains("wolo-.*-$1"));
+    assert!(!script.contains("the first for the platform"));
 
     let input = parse(
         r#"{

@@ -42,7 +42,10 @@ module's `dir` in `dist`.
   `binary`.
 * `detect`: operating systems to recognise without a release for them.
 * `os_note`: a note added to the error for unsupported operating systems.
-* `asset_prefix`: only pick release assets prefixed with `<name>-`.
+* `asset_prefix`: only pick release archives named
+  `<name>-...-<platform>.tar.gz`. They are always preferred, but without
+  this a release which has none falls back to its first archive for the
+  platform.
 * `tag_prefix`: the name release tags may be prefixed with, as in
   `<tag_prefix>-0.1.4`. Defaults to `name`.
 

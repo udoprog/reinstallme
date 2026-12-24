@@ -40,7 +40,8 @@ Your releases carry archives named `<name>-<version>-<arch>-<os>.tar.gz`
 with the binaries at the archive root. Their tags are the bare version
 (`0.1.4`, `v0.1.4`, `2026-05-04`) or the version prefixed with the
 project's name (`trug-0.1.4`), as tagged for a crate in a workspace;
-releases of other crates in the same repository are skipped.
+releases of other crates in the same repository are skipped. The newest
+release is the one with the highest version, not the last one published.
 
 The rendered script is plain POSIX `sh` that needs only `tar`, `awk` and
 `curl` or `wget`. It works out the machine's `<arch>-<os>`, refuses

@@ -247,6 +247,13 @@ impl Machine {
         self.root.join(path)
     }
 
+    /// The file answering with the list of releases.
+    #[cfg(feature = "reinstall")]
+    fn list(&self, repo: &str) -> PathBuf {
+        let path = format!("web/api.github.com/repos/{repo}/releases?per_page=100");
+        self.root.join(path)
+    }
+
     fn requests(&self) -> Vec<String> {
         fs::read_to_string(self.root.join("web/requests"))
             .unwrap_or_default()
@@ -458,6 +465,9 @@ fn installs_a_pinned_version() {
         ("0.1.0", "trug-0.1.0"),
         ("trug-0.1.0", "trug-0.1.0"),
         ("0.1.0", "0.1.0"),
+        ("0.1.0", "trug-v0.1.0"),
+        ("0.1.0", "v0.1.0"),
+        ("v0.1.0", "trug-v0.1.0"),
         ("v0.1.0", "v0.1.0"),
         ("2026-05-04", "2026-05-04"),
     ]
@@ -719,6 +729,152 @@ fn ignores_trailing_slashes() {
             "{}",
             outcome.stdout
         );
+    }
+}
+
+/// What `update` picks from the releases of `trug` which the script is given.
+#[cfg(feature = "reinstall")]
+fn update_picks(machine: &Machine) -> Option<reinstallme::reinstall::Release> {
+    let list = fs::read(machine.list("udoprog/trug")).unwrap();
+    let releases: Vec<reinstallme::reinstall::Release> = serde_json::from_slice(&list).unwrap();
+    reinstallme::reinstall::latest(&releases, "trug").cloned()
+}
+
+#[test]
+fn picks_the_release_update_does() {
+    for (n, (tags, expected)) in [
+        (&["trug-0.1.9", "trug-0.2.0"][..], Some("trug-0.2.0")),
+        (&["0.9.0", "0.10.0", "0.2.0"], Some("0.10.0")),
+        (&["0.1.3", "v0.1.4", "0.1.2"], Some("v0.1.4")),
+        (&["1.0.0", "trug-0.1.0"], Some("trug-0.1.0")),
+        (&["trug-v1.0", "trug-0.9.9"], Some("trug-v1.0")),
+        (&["trug-0.2.0", "trug-v0.2", "trug-0.2"], Some("trug-0.2.0")),
+        (&["0.2.0-rc1", "0.2.0", "0.2.0-1"], Some("0.2.0-1")),
+        (&["2026-05-04", "2026-05-04-1"], Some("2026-05-04-1")),
+        (&["2026-05-31", "2026-10-01"], Some("2026-10-01")),
+        (&["trug-module-0.4.0", "trugx-0.3.0", "0.1"], Some("0.1")),
+        (&["trug-0x2", "trug-0.1.0"], Some("trug-0.1.0")),
+        (&["trug-0x2", "0rc1", "nightly", "v"], None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let releases = tags.iter().map(|tag| Release::trug(tag));
+        let machine = Machine::new(&format!("same-release-{n}"))
+            .release("udoprog/trug", &releases.collect::<Vec<_>>());
+
+        let outcome = machine.install(trug());
+
+        match expected {
+            Some(tag) => {
+                outcome.succeeded();
+                assert_eq!(machine.binaries(), pairs(&[("trug", tag)]), "{tags:?}");
+            }
+            None => outcome.failed("no release of trug found"),
+        }
+
+        #[cfg(feature = "reinstall")]
+        assert_eq!(
+            update_picks(&machine).as_ref().map(|r| r.tag_name.as_str()),
+            expected,
+            "{tags:?}"
+        );
+    }
+}
+
+#[test]
+fn picks_the_archive_update_does() {
+    let trug_archive = archive("trug-0.2.0");
+    let other = archive("other-0.2.0");
+    let bare = archive("trug");
+    let similar = archive("trugx-0.2.0");
+    let foreign = format!("trug-0.2.0-{}.tar.gz", other_platform());
+    let checksum = format!("{trug_archive}.sha256");
+
+    // The last is picked only without `asset_prefix`, and never by `update`.
+    for (n, (names, expected, fallback)) in [
+        (&[&other, &trug_archive][..], Some(&trug_archive), None),
+        (&[&similar, &bare], Some(&bare), None),
+        (
+            &[&checksum, &foreign, &trug_archive],
+            Some(&trug_archive),
+            None,
+        ),
+        (&[&foreign, &similar, &other], None, Some(&similar)),
+        (&[&foreign, &checksum], None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // A tag which looks like the name of an archive does not count.
+        let mut release = Release::new("trug-0.2.0");
+
+        for name in names {
+            release = release.asset(name, &[("trug", name)]);
+        }
+
+        let machine =
+            Machine::new(&format!("same-archive-{n}")).release("udoprog/trug", &[release]);
+
+        for (asset_prefix, expected) in [(true, expected), (false, expected.or(fallback))] {
+            let outcome = machine.install(trug().asset_prefix(asset_prefix));
+
+            match expected {
+                Some(name) => {
+                    outcome.succeeded();
+                    assert_eq!(machine.binaries(), pairs(&[("trug", name)]), "{names:?}");
+                }
+                None => {
+                    outcome.failed("no prebuilt trug for");
+                }
+            }
+        }
+
+        #[cfg(feature = "reinstall")]
+        assert_eq!(
+            update_picks(&machine)
+                .unwrap()
+                .asset("trug", platform())
+                .map(|asset| &asset.name),
+            expected,
+            "{names:?}"
+        );
+    }
+}
+
+#[test]
+fn picks_the_binary_update_does() {
+    for (n, (files, expected)) in [
+        (&[("trug", "root")][..], Some("root")),
+        (&[("README.md", "readme"), ("./trug", "dot")], Some("dot")),
+        (&[("bin/trug", "nested"), ("trug", "root")], Some("root")),
+        (&[("bin/trug", "nested"), ("trugx", "similar")], None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = archive("trug-0.2.0");
+        let machine = Machine::new(&format!("same-binary-{n}"))
+            .release("udoprog/trug", &[Release::new("0.2.0").asset(&name, files)]);
+
+        let outcome = machine.install(trug());
+
+        match expected {
+            Some(data) => {
+                outcome.succeeded();
+                assert_eq!(machine.binaries(), pairs(&[("trug", data)]), "{files:?}");
+            }
+            None => outcome.failed("archive has no trug binary"),
+        }
+
+        #[cfg(feature = "reinstall")]
+        {
+            let archive = machine.download("udoprog/trug", "0.2.0", &name);
+            let to = machine.root.join("extracted");
+            let result = reinstallme::reinstall::extract(&archive, "trug", &to);
+            assert_eq!(result.is_ok(), expected.is_some(), "{files:?}");
+            assert_eq!(fs::read_to_string(&to).ok().as_deref(), expected);
+        }
     }
 }
 

@@ -63,25 +63,65 @@ fetch() {
     fi
 }
 
-# Picks the download URL ending in -<platform>.tar.gz from release JSON on stdin.
+# Picks the download URL of the archive for the platform given from release
+# JSON on stdin: the first named wolo-...-<platform>.tar.gz, or when there is
+# none, the first for the platform.
 pick_asset() {
     grep -o '"browser_download_url": *"[^"]*"' |
         sed 's/^[^:]*: *"//; s/"$//' |
-        grep -e "-$1\\.tar\\.gz\$" |
-        head -n 1
+        awk -F / -v suffix="-$1.tar.gz" '
+            function is_archive(name,    start) {
+                start = length(name) - length(suffix) + 1
+                return start > 0 && substr(name, start) == suffix
+            }
+            !is_archive($NF) { next }
+            index($NF, "wolo-") == 1 && is_archive(substr($NF, length("wolo-"))) {
+                print
+                found = 1
+                exit
+            }
+            other == "" { other = $0 }
+            END { if (!found && other != "") print other }
+        '
 }
 
 # Picks the newest release's tag from release list JSON on stdin, skipping
-# pre-releases: the first tagged wolo-<version>, or when there is none,
-# the first tagged with a bare version. Other packages' releases are skipped.
+# pre-releases: the highest version tagged wolo-<version>, or when there is
+# none, the highest tagged with a bare version. The first wins a tie. Other
+# packages' releases are skipped.
 pick_tag() {
     grep -o -e '"tag_name": *"[^"]*"' -e '"prerelease": *[a-z]*' |
         awk -F '"' '
+            # Splits off the numbers a version starts with, and counts them.
+            function numbers(version, out,    n, i) {
+                sub(/^v/, "", version)
+                n = split(version, out, /[.-]/)
+                i = 1
+                while (i <= n && out[i] ~ /^[0-9]+$/) i++
+                return i - 1
+            }
+            function is_newer(a, b,    as, bs, n, m, i, x, y) {
+                n = numbers(a, as)
+                m = numbers(b, bs)
+                for (i = 1; i <= n || i <= m; i++) {
+                    x = i <= n ? as[i] + 0 : 0
+                    y = i <= m ? bs[i] + 0 : 0
+                    if (x != y) return (x > y)
+                }
+                return 0
+            }
             $2 == "tag_name" { tag = $4 }
             $2 != "prerelease" || $3 !~ /false/ { next }
-            tag ~ /^wolo-v?[0-9]/ { print tag; found = 1; exit }
-            bare == "" && tag ~ /^v?[0-9]/ { bare = tag }
-            END { if (!found && bare != "") print bare }
+            tag ~ /^wolo-v?[0-9]+([.-]|$)/ {
+                version = tag
+                sub(/^wolo-/, "", version)
+                if (best == "" || is_newer(version, best)) { best = version; prefixed = tag }
+                next
+            }
+            tag ~ /^v?[0-9]+([.-]|$)/ {
+                if (bare == "" || is_newer(tag, bare)) bare = tag
+            }
+            END { if (prefixed != "") print prefixed; else if (bare != "") print bare }
         '
 }
 
@@ -109,10 +149,11 @@ main() {
     if [ -n "$version" ]; then
         say "looking up release $version"
 
-        # A bare version may be tagged with the prefix or without it.
+        # A version may be tagged with the prefix or without it, and with a v.
         case "$version" in
         wolo-*) set -- "$version" ;;
-        *) set -- "wolo-$version" "$version" ;;
+        v*) set -- "wolo-$version" "$version" ;;
+        *) set -- "wolo-$version" "wolo-v$version" "$version" "v$version" ;;
         esac
     else
         say "looking up the latest release"
@@ -143,7 +184,8 @@ main() {
     say "downloading $url"
     fetch "$url" "$tmp/wolo.tar.gz" || die "download failed"
     mkdir "$tmp/extract"
-    tar -xzf "$tmp/wolo.tar.gz" -C "$tmp/extract" wolo || die "archive has no wolo binary"
+    tar -xzf "$tmp/wolo.tar.gz" -C "$tmp/extract" || die "could not unpack the archive"
+    [ -f "$tmp/extract/wolo" ] || die "archive has no wolo binary"
 
     # Staged inside $dir, so that renaming replaces each binary in one step.
     mkdir -p "$dir" || die "could not create $dir"
