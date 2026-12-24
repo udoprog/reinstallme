@@ -96,11 +96,14 @@ pick_tag() {
     grep -o -e '"tag_name": *"[^"]*"' -e '"prerelease": *[a-z]*' |
         awk -F '"' '
             # Splits off the numbers a version starts with, and counts them.
+            # Whether anything but a build after a + follows is out["suffix"].
             function numbers(version, out,    n, i) {
                 sub(/^v/, "", version)
+                sub(/[+].*/, "", version)
                 n = split(version, out, /[.-]/)
                 i = 1
                 while (i <= n && out[i] ~ /^[0-9]+$/) i++
+                out["suffix"] = (i <= n)
                 return i - 1
             }
             function is_newer(a, b,    as, bs, n, m, i, x, y) {
@@ -111,17 +114,17 @@ pick_tag() {
                     y = i <= m ? bs[i] + 0 : 0
                     if (x != y) return (x > y)
                 }
-                return 0
+                return (as["suffix"] < bs["suffix"])
             }
             $2 == "tag_name" { tag = $4 }
             $2 != "prerelease" || $3 !~ /false/ { next }
-            tag ~ /^kick-v?[0-9]+([.-]|$)/ {
+            tag ~ /^kick-v?[0-9]+([.+-]|$)/ {
                 version = tag
                 sub(/^kick-/, "", version)
                 if (best == "" || is_newer(version, best)) { best = version; prefixed = tag }
                 next
             }
-            tag ~ /^v?[0-9]+([.-]|$)/ {
+            tag ~ /^v?[0-9]+([.+-]|$)/ {
                 if (bare == "" || is_newer(tag, bare)) bare = tag
             }
             END { if (prefixed != "") print prefixed; else if (bare != "") print bare }

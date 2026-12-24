@@ -119,29 +119,46 @@ impl Platform {
 ///
 /// Compares the leading numeric segments split on `.` and `-` after an
 /// optional `v`, ignoring trailing zeros, so `1.2.3` and dated `2026-05-04`
-/// tags both order as expected. `None` if either is not a version, as with a
-/// build from source.
+/// tags both order as expected. With the same numbers, one followed by
+/// anything else, like `1.2.3-rc.1`, is older than one which is not, but two
+/// such are not told apart. A build, like `+abc`, is ignored. `None` if either
+/// is not a version, as with a build from source.
 pub fn is_newer(latest: &str, current: &str) -> Option<bool> {
     Some(parse_version(latest)? > parse_version(current)?)
 }
 
-fn parse_version(version: &str) -> Option<Vec<u64>> {
+/// Ordered by its numbers, and then with a suffix before without.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ParsedVersion {
+    numbers: Vec<u64>,
+    is_final: bool,
+}
+
+fn parse_version(version: &str) -> Option<ParsedVersion> {
     let version = version.strip_prefix('v').unwrap_or(version);
+    let version = version.split('+').next().unwrap_or(version);
 
-    let mut parts = version
-        .split(['.', '-'])
-        .map_while(|p| p.parse::<u64>().ok())
-        .collect::<Vec<_>>();
+    let mut numbers = Vec::new();
+    let mut is_final = true;
 
-    if parts.is_empty() {
+    for part in version.split(['.', '-']) {
+        let Ok(number) = part.parse::<u64>() else {
+            is_final = false;
+            break;
+        };
+
+        numbers.push(number);
+    }
+
+    if numbers.is_empty() {
         return None;
     }
 
-    while parts.len() > 1 && parts.last() == Some(&0) {
-        parts.pop();
+    while numbers.len() > 1 && numbers.last() == Some(&0) {
+        numbers.pop();
     }
 
-    Some(parts)
+    Some(ParsedVersion { numbers, is_final })
 }
 
 /// The version a release tag names: the tag without a leading `<prefix>-`
@@ -161,8 +178,8 @@ fn strip_tag_prefix<'a>(tag: &'a str, prefix: &str) -> Option<&'a str> {
 /// none, the newest tagged with a bare version. Drafts and pre-releases are
 /// skipped, and the first wins a tie.
 pub fn latest<'a>(releases: &'a [Release], prefix: &str) -> Option<&'a Release> {
-    let mut prefixed: Option<(&Release, Vec<u64>)> = None;
-    let mut bare: Option<(&Release, Vec<u64>)> = None;
+    let mut prefixed: Option<(&Release, ParsedVersion)> = None;
+    let mut bare: Option<(&Release, ParsedVersion)> = None;
 
     for release in releases {
         if release.draft || release.prerelease {
@@ -475,6 +492,12 @@ impl fmt::Debug for Reporter {
     }
 }
 
+/// How long to wait for a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long to wait for the server to answer, and then for more of the answer.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How often [`Event::DownloadProgress`] is sent at most.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -629,6 +652,9 @@ impl Update {
     /// Refuses to replace an executable a package manager or installer owns:
     /// under `/usr` (but not `/usr/local`) on Unix, under `Program Files` on
     /// Windows.
+    ///
+    /// Fails if GitHub does not answer, or takes more than a minute to send the
+    /// list of releases.
     pub fn check(&self) -> Result<Check, Error> {
         self.check_with(&Real)
     }
@@ -643,7 +669,7 @@ impl Update {
             .and_then(|exe| fs.canonicalize(&exe))
             .map_err(io_error(Path::new("current executable")))?;
 
-        if is_managed(&exe) {
+        if is_managed(fs, &exe) {
             return Err(Error::Managed { exe });
         }
 
@@ -652,12 +678,7 @@ impl Update {
             .or_else(Platform::current)
             .ok_or(Error::UnsupportedPlatform)?;
 
-        let client = Client::builder()
-            .user_agent(format!("{}/{}", self.name, self.current))
-            .connect_timeout(Duration::from_secs(30))
-            .timeout(None)
-            .build()
-            .map_err(Error::Client)?;
+        let client = self.client(TIMEOUT)?;
 
         let releases = self.releases(&client, |request| client.execute(request))?;
 
@@ -705,6 +726,18 @@ impl Update {
             exe,
             reporter: self.reporter.clone(),
         }))
+    }
+
+    /// The blocking client applies `timeout` until the headers arrive, and then
+    /// anew to each read of the body, so that a stalled download fails and a
+    /// slow one does not. Set on a request it would limit the whole transfer.
+    fn client(&self, timeout: Duration) -> Result<Client, Error> {
+        Client::builder()
+            .user_agent(format!("{}/{}", self.name, self.current))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(timeout)
+            .build()
+            .map_err(Error::Client)
     }
 
     /// Ask the GitHub API for the releases, making requests with `send`.
@@ -793,7 +826,8 @@ impl Pending {
     /// [`Update::reporter`].
     ///
     /// If GitHub has a SHA-256 digest for the archive and the download does
-    /// not match it, the executable is left as it is.
+    /// not match it, or if nothing more of it arrives for a minute, the
+    /// executable is left as it is.
     pub fn install(self) -> Result<(), Error> {
         self.install_with(&Real)
     }
@@ -914,15 +948,32 @@ fn request(client: &Client, url: &str, token: Option<&Token>) -> reqwest::Result
     request.build()
 }
 
-fn is_managed(exe: &Path) -> bool {
+fn is_managed<F>(fs: &F, exe: &Path) -> bool
+where
+    F: Filesystem,
+{
     if cfg!(windows) {
-        return ["ProgramFiles", "ProgramFiles(x86)"]
+        let dirs = ["ProgramFiles", "ProgramFiles(x86)"]
             .into_iter()
             .filter_map(std::env::var_os)
-            .any(|dir| exe.starts_with(dir));
+            .map(PathBuf::from);
+        return is_below(fs, exe, dirs);
     }
 
     exe.starts_with("/usr") && !exe.starts_with("/usr/local")
+}
+
+/// Whether the canonical path `exe` is in one of `dirs`.
+///
+/// They are canonicalized too, since on Windows that turns `C:\` into
+/// `\\?\C:\`, which is not a prefix of the same path without it.
+fn is_below<F>(fs: &F, exe: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> bool
+where
+    F: Filesystem,
+{
+    dirs.into_iter()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .any(|dir| exe.starts_with(fs.canonicalize(&dir).unwrap_or(dir)))
 }
 
 /// Extract `binary` from the root of `archive` to `to`.
@@ -1121,6 +1172,32 @@ mod tests {
     }
 
     #[test]
+    fn compares_pre_releases() {
+        let newer = |a, b| is_newer(a, b).unwrap();
+        assert!(newer("1.0.0", "1.0.0-rc.1"));
+        assert!(newer("v1.0", "1.0.0-rc.1"));
+        assert!(newer("1.0.1-rc.1", "1.0.0"));
+        assert!(newer("1.0.0-1", "1.0.0-rc.1"));
+        assert!(newer("2026-05-04", "2026-05-04-nightly"));
+        assert!(!newer("1.0.0-rc.1", "1.0.0"));
+        assert!(!newer("1.0.0-rc.1", "1.0.0-rc.1"));
+        assert!(!newer("1.0.0-rc.2", "1.0.0-rc.1"));
+        assert!(!newer("0.9.9", "1.0.0-rc.1"));
+    }
+
+    #[test]
+    fn ignores_builds() {
+        let newer = |a, b| is_newer(a, b).unwrap();
+        assert!(!newer("0.1.3", "0.1.3+abc"));
+        assert!(!newer("0.1.3+abc", "0.1.3"));
+        assert!(!newer("0.1.3+1", "0.1.3+0.build-9"));
+        assert!(newer("0.1.4", "0.1.3+abc"));
+        assert!(newer("0.1.3", "0.1.3-rc.1+abc"));
+        assert!(newer("2+abc", "1"));
+        assert!(is_newer("+1", "0.1.0").is_none());
+    }
+
+    #[test]
     fn compares_dated() {
         let newer = |a, b| is_newer(a, b).unwrap();
         assert!(newer("2026-05-04", "2026-05-03"));
@@ -1196,6 +1273,13 @@ mod tests {
 
         let list = releases(&[("2026-05-04", false), ("2026-05-04-1", false)]);
         assert_eq!(latest_tag(&list, "kick"), Some("2026-05-04-1"));
+
+        let list = releases(&[
+            ("0.2.0-rc.1", false),
+            ("0.2.0+abc", false),
+            ("0.2.0", false),
+        ]);
+        assert_eq!(latest_tag(&list, "trug"), Some("0.2.0+abc"));
 
         let mut list = releases(&[("trug-module-0.1.1", false), ("nightly", false)]);
         assert_eq!(latest_tag(&list, "trug"), None);
@@ -1463,11 +1547,96 @@ mod tests {
             return;
         }
 
-        assert!(is_managed(Path::new("/usr/bin/wolo")));
-        assert!(is_managed(Path::new("/usr/sbin/wolo")));
-        assert!(!is_managed(Path::new("/usr/local/bin/wolo")));
-        assert!(!is_managed(Path::new("/home/me/.local/bin/wolo")));
-        assert!(!is_managed(Path::new("/usrx/bin/wolo")));
+        let (_, fs) = memory(&[]);
+        let managed = |exe| is_managed(&fs, Path::new(exe));
+        assert!(managed("/usr/bin/wolo"));
+        assert!(managed("/usr/sbin/wolo"));
+        assert!(!managed("/usr/local/bin/wolo"));
+        assert!(!managed("/home/me/.local/bin/wolo"));
+        assert!(!managed("/usrx/bin/wolo"));
+    }
+
+    #[test]
+    fn finds_directories_by_their_canonical_path() {
+        let (_, fs) = memory(&[("/real/wolo/wolo", b"")]);
+        fs.symlink("/real", "/programs").unwrap();
+
+        let exe = fs.canonicalize("/programs/wolo/wolo").unwrap();
+        let below = |dirs: &[&str]| is_below(&fs, &exe, dirs.iter().map(PathBuf::from));
+        assert!(below(&["/programs"]));
+        assert!(below(&["/missing", "/programs"]));
+        assert!(!below(&["/missing", ""]));
+        assert!(!below(&[]));
+
+        // One which is not there is compared as it is.
+        let dirs = [PathBuf::from("/missing")];
+        assert!(is_below(&fs, Path::new("/missing/wolo"), dirs));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_installs_under_program_files() {
+        let dir = std::env::var_os("ProgramFiles").unwrap();
+        let dir = Real.canonicalize(Path::new(&dir)).unwrap();
+        assert!(is_managed(&Real, &dir.join("wolo").join("wolo.exe")));
+
+        let exe = std::env::current_exe().unwrap();
+        assert!(!is_managed(&Real, &Real.canonicalize(&exe).unwrap()));
+    }
+
+    /// Request a file of ten bytes from a server which sends `sent` of them,
+    /// one each `pause`, and then goes quiet. Returns how many arrived before
+    /// `timeout` ended it, if it did.
+    fn stall(sent: usize, pause: Duration, timeout: Duration) -> Result<usize, usize> {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (done, finished) = mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            _ = stream.read(&mut [0; 1024]).unwrap();
+
+            if sent > 0 {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+                    .unwrap();
+            }
+
+            for _ in 0..sent {
+                std::thread::sleep(pause);
+                stream.write_all(b"x").unwrap();
+            }
+
+            // Keeps the connection open until the client is through.
+            _ = finished.recv();
+        });
+
+        let update = Update::new("trug", "udoprog/trug", "0.1.0");
+        let client = update.client(timeout).unwrap();
+        let mut body = Vec::new();
+
+        let result = client
+            .get(url)
+            .send()
+            .map_err(io::Error::other)
+            .and_then(|mut response| response.read_to_end(&mut body));
+
+        drop(done);
+        server.join().unwrap();
+        result.map_err(|_| body.len())
+    }
+
+    #[test]
+    fn only_a_stalled_request_times_out() {
+        let timeout = Duration::from_millis(500);
+        assert_eq!(stall(0, Duration::ZERO, timeout), Err(0));
+        assert_eq!(stall(3, Duration::ZERO, timeout), Err(3));
+
+        // Takes twice the timeout in all.
+        assert_eq!(stall(10, Duration::from_millis(100), timeout), Ok(10));
     }
 
     #[test]
