@@ -28,7 +28,7 @@ todo = "deny"
 unimplemented = "deny"
 
 [dependencies]
-reinstallme = { version = "0.1.5", path = ".." }
+reinstallme = { version = "0.2.0", path = ".." }
 trug-module = "0.4.1"
 
 [package.metadata.trug.module]
