@@ -18,7 +18,7 @@ members = ["install-tests", "trug"]
 [features]
 default = []
 reinstall = ["dep:flate2", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha2", "dep:tar", "dep:zip"]
-terrarium-core1 = ["reinstall", "dep:terrarium-core1"]
+terrarium = ["reinstall", "dep:terrarium-core"]
 terrarium09 = ["reinstall", "dep:terrarium09"]
 
 [lints.clippy]
@@ -39,13 +39,13 @@ serde = { version = "1.0.230", features = ["derive"], optional = true }
 serde_json = { version = "1.0.157", optional = true }
 sha2 = { version = "0.11.3", optional = true }
 tar = { version = "0.4.47", default-features = false, optional = true }
-terrarium-core1 = { version = "1.0.0", package = "terrarium-core", default-features = false, features = ["std", "alloc"], optional = true }
+terrarium-core = { version = "1.0.0", default-features = false, features = ["std", "alloc"], optional = true }
 terrarium09 = { version = "0.9", package = "terrarium", default-features = false, features = ["std", "alloc"], optional = true }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"], optional = true }
 
 [dev-dependencies]
 http = "1.6.0"
-terrarium-core1 = { version = "1.0.0", package = "terrarium-core", default-features = false, features = ["std", "alloc"] }
+terrarium-core = { version = "1.0.0", default-features = false, features = ["std", "alloc"] }
 terrarium010 = { version = "0.10", package = "terrarium", default-features = false, features = ["std", "alloc", "memory"] }
 terrarium09 = { version = "0.9", package = "terrarium", default-features = false, features = ["std", "alloc", "memory"] }
 

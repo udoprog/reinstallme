@@ -24,7 +24,7 @@ jobs:
     - uses: dtolnay/rust-toolchain@1.89
     - run: cargo build --workspace --lib
     - run: cargo build --workspace --lib --features reinstall
-    - run: cargo build --workspace --lib --features terrarium-core1
+    - run: cargo build --workspace --lib --features terrarium
 
   msrv-terrarium09:
     runs-on: ubuntu-latest

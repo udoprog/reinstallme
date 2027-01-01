@@ -109,7 +109,7 @@ It works in the real filesystem, or in any other which implements
 [`Filesystem`][crate::fs::Filesystem]. To test an update in memory, it is
 implemented for [terrarium]:
 
-* `terrarium-core1` is the feature for terrarium `0.10` and later, through
+* `terrarium` is the feature for terrarium `0.10` and later, through
   [terrarium-core] `1.0`.
 * `terrarium09` is the feature for terrarium `0.9`, and needs Rust 1.95.
 

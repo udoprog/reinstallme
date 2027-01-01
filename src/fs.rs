@@ -2,7 +2,7 @@
 //!
 //! [`Real`] is used unless another [`Filesystem`] is given. The `Filesystem` of
 //! [terrarium] is one too, so an update can be tested in memory or staged: with
-//! the `terrarium-core1` feature that of terrarium `0.10` and later, which is
+//! the `terrarium` feature that of terrarium `0.10` and later, which is
 //! in [terrarium-core] `1.0`, and with `terrarium09` that of `0.9`.
 //!
 //! [terrarium]: https://docs.rs/terrarium
@@ -109,7 +109,7 @@ impl Filesystem for Real {
     }
 }
 
-#[cfg(any(test, feature = "terrarium09", feature = "terrarium-core1"))]
+#[cfg(any(test, feature = "terrarium09", feature = "terrarium"))]
 macro_rules! terrarium {
     ($terrarium:ident, $set_mode:expr) => {
         impl Filesystem for $terrarium::Filesystem {
@@ -167,11 +167,11 @@ macro_rules! terrarium {
 #[cfg(any(test, feature = "terrarium09"))]
 terrarium!(terrarium09, |fs, path, mode| fs.set_mode(path, mode));
 
-#[cfg(any(test, feature = "terrarium-core1"))]
-terrarium!(terrarium_core1, |fs, path, mode| {
-    use terrarium_core1::unix::PermissionsExt;
+#[cfg(any(test, feature = "terrarium"))]
+terrarium!(terrarium_core, |fs, path, mode| {
+    use terrarium_core::unix::PermissionsExt;
 
-    fs.set_permissions(path, terrarium_core1::Permissions::from_mode(mode))
+    fs.set_permissions(path, terrarium_core::Permissions::from_mode(mode))
 });
 
 #[cfg(test)]
@@ -245,14 +245,14 @@ mod tests {
     }
 
     #[test]
-    fn terrarium() {
+    fn terrarium09() {
         let fs = terrarium09::Filesystem::from(terrarium09::Memory::new());
         fs.create_dir_all("/dir").unwrap();
         conforms(&fs, Path::new("/dir"));
     }
 
     #[test]
-    fn terrarium_core() {
+    fn terrarium() {
         let fs = terrarium010::Filesystem::from(terrarium010::Memory::new());
         fs.create_dir_all("/dir").unwrap();
         conforms(&fs, Path::new("/dir"));
